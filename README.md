@@ -132,6 +132,9 @@ All LangGraph nodes (`dispatcher`, `calling_agent`, `detail_agent`, `rag_agent`,
 - `configure_langsmith_tracing()` (`agents/llm_config.py`) **intentionally disables LangSmith uploads during `pytest`** (`PYTEST_CURRENT_TEST` guard) so automated tests remain fast, offline, and clean.
 - Supports US, EU, and AWS US workspaces via `LANGSMITH_ENDPOINT` (e.g., `https://aws.api.smith.langchain.com`).
 - Properly distinguishes Tracing-Only keys (`lsv2_tr_*`, upload-only) from full-access keys (`lsv2_pt_*` / `lsv2_sk_*`) in the Observability UI and verification script.
+- **Captured Trace Evidence** (embedded in [docs/test_results.md](docs/test_results.md#langsmith-trace-evidence)):
+  - [Successful LangGraph Execution Trace](docs/evidence/langsmith_successful_trace.png) — live multi-turn LangGraph run showing node and routing spans (`dispatcher` → `calling_agent` → `decision_agent` → `end_node`).
+  - [Controlled Failure Trace (`IntentionalLangSmithVerificationError`)](docs/evidence/langsmith_failed_trace.png) — an intentional controlled synthetic failure generated via `python -m evaluation.verify_langsmith_live` to verify error observability in LangSmith, not an accidental application failure.
 
 ---
 
