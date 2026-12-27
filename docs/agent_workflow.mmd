@@ -1,0 +1,36 @@
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	dispatcher(dispatcher)
+	calling_agent(calling_agent)
+	detail_agent(detail_agent)
+	rag_agent(rag_agent)
+	decision_agent(decision_agent)
+	human_handoff(human_handoff)
+	end_node(end_node)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> dispatcher;
+	calling_agent -.-> decision_agent;
+	calling_agent -.-> detail_agent;
+	calling_agent -.-> end_node;
+	calling_agent -.-> rag_agent;
+	decision_agent -.-> end_node;
+	decision_agent -.-> human_handoff;
+	detail_agent -.-> decision_agent;
+	detail_agent -.-> end_node;
+	dispatcher -.-> calling_agent;
+	dispatcher -.-> decision_agent;
+	dispatcher -.-> detail_agent;
+	dispatcher -.-> end_node;
+	dispatcher -.-> rag_agent;
+	human_handoff --> end_node;
+	rag_agent -.-> decision_agent;
+	rag_agent -.-> end_node;
+	end_node --> __end__;
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc

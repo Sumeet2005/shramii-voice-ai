@@ -1,0 +1,81 @@
+"""Grounded multilingual RAG knowledge system exports for Shramii Voice AI."""
+
+from rag.embeddings import (
+    DEFAULT_EMBEDDING_CACHE_DIR,
+    DEFAULT_EMBEDDING_MODEL,
+    EmbeddingInitializationError,
+    EmbeddingSettings,
+    get_embedding_settings,
+    get_embeddings,
+)
+from rag.knowledge_base import (
+    SHRAMII_COLLECTION_NAME,
+    ChromaPersistenceError,
+    ChromaSettings,
+    EmptyKnowledgeDocumentError,
+    KnowledgeBaseError,
+    KnowledgeBaseFileError,
+    get_chroma_settings,
+    get_vector_store,
+    load_all_knowledge_documents,
+    load_and_split_document,
+    sync_documents_to_chroma,
+)
+from rag.qa_service import (
+    RAG_GROUNDED_SYSTEM_PROMPT,
+    GroqRAGAnswerGenerator,
+    RAGAnswerGenerator,
+    RAGGenerationError,
+    RAGService,
+)
+from rag.retriever import (
+    DEFAULT_MIN_RELEVANCE_THRESHOLD,
+    DEFAULT_TOP_K,
+    KnowledgeRetriever,
+    cosine_distance_to_relevance,
+)
+from rag.schemas import (
+    IngestionSummary,
+    RAGAnswerResult,
+    RAGQueryInput,
+    RawRAGAnswerOutput,
+    RetrievalResult,
+    RetrievedChunk,
+    SourceReference,
+)
+
+__all__ = [
+    "DEFAULT_EMBEDDING_CACHE_DIR",
+    "DEFAULT_EMBEDDING_MODEL",
+    "DEFAULT_MIN_RELEVANCE_THRESHOLD",
+    "DEFAULT_TOP_K",
+    "RAG_GROUNDED_SYSTEM_PROMPT",
+    "SHRAMII_COLLECTION_NAME",
+    "ChromaPersistenceError",
+    "ChromaSettings",
+    "EmbeddingInitializationError",
+    "EmbeddingSettings",
+    "EmptyKnowledgeDocumentError",
+    "GroqRAGAnswerGenerator",
+    "IngestionSummary",
+    "KnowledgeBaseError",
+    "KnowledgeBaseFileError",
+    "KnowledgeRetriever",
+    "RAGAnswerGenerator",
+    "RAGAnswerResult",
+    "RAGGenerationError",
+    "RAGQueryInput",
+    "RAGService",
+    "RawRAGAnswerOutput",
+    "RetrievalResult",
+    "RetrievedChunk",
+    "SourceReference",
+    "cosine_distance_to_relevance",
+    "get_chroma_settings",
+    "get_embedding_settings",
+    "get_embeddings",
+    "get_vector_store",
+    "load_all_knowledge_documents",
+    "load_and_split_document",
+    "sync_documents_to_chroma",
+]
