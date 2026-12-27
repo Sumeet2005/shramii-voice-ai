@@ -95,7 +95,7 @@ The compiled `StateGraph` ([docs/agent_workflow.mmd](docs/agent_workflow.mmd)) u
 Regenerate the compiled Mermaid diagram at any time:
 
 ```powershell
-.\\.venv\\Scripts\\python.exe -m graph.runner --export-mermaid
+.\.venv\Scripts\python.exe -m graph.runner --export-mermaid
 ```
 
 ---
@@ -140,9 +140,9 @@ All LangGraph nodes (`dispatcher`, `calling_agent`, `detail_agent`, `rag_agent`,
 ### 8.1 Create & Activate Virtual Environment
 
 ```powershell
-cd C:\\Users\\sumeet\\Desktop\\shramii-voice-ai
+cd C:\Users\sumeet\Desktop\shramii-voice-ai
 py -3.12 -m venv .venv
-.\\.venv\\Scripts\\Activate.ps1
+.\.venv\Scripts\Activate.ps1
 python --version
 ```
 
@@ -172,7 +172,7 @@ docker compose up -d
 ### 8.5 Initialize Database Schemas & Constraints
 
 ```powershell
-.\\.venv\\Scripts\\python.exe -m database.init_db
+.\.venv\Scripts\python.exe -m database.init_db
 ```
 
 This idempotently creates the 6 PostgreSQL tables, applies `btree_gist` migration `001_add_technician_slot_overlap_exclusion`, and creates the 3 MongoDB collections with all 10 indexes.
@@ -183,10 +183,10 @@ This idempotently creates the 6 PostgreSQL tables, applies `btree_gist` migratio
 
 ```powershell
 # Default: seeds 14 synthetic customers, 3 technicians, 15 slots, 10 visits, 4 waiting-list rows for tomorrow IST
-.\\.venv\\Scripts\\python.exe -m database.seed
+.\.venv\Scripts\python.exe -m database.seed
 
 # Or seed for a specific Asia/Kolkata service date:
-.\\.venv\\Scripts\\python.exe -m database.seed --service-date 2026-12-28
+.\.venv\Scripts\python.exe -m database.seed --service-date 2026-12-28
 ```
 
 ### 8.7 Ingest the Multilingual RAG Knowledge Base
@@ -194,20 +194,20 @@ This idempotently creates the 6 PostgreSQL tables, applies `btree_gist` migratio
 The first run downloads `paraphrase-multilingual-MiniLM-L12-v2` (~470 MB) into `.cache/huggingface` and indexes `rag/documents/faq.md` and `rag/documents/price_list.md` into `.chroma/` (`29` chunks):
 
 ```powershell
-.\\.venv\\Scripts\\python.exe -m rag.ingestion
+.\.venv\Scripts\python.exe -m rag.ingestion
 ```
 
 Optional retrieval calibration check:
 
 ```powershell
-.\\.venv\\Scripts\\python.exe -m rag.smoke_test
-.\\.venv\\Scripts\\python.exe -m rag.smoke_test --live-llm
+.\.venv\Scripts\python.exe -m rag.smoke_test
+.\.venv\Scripts\python.exe -m rag.smoke_test --live-llm
 ```
 
 ### 8.8 Launch the Streamlit Operations Dashboard
 
 ```powershell
-.\\.venv\\Scripts\\streamlit.exe run app.py --server.port 8501
+.\.venv\Scripts\streamlit.exe run app.py --server.port 8501
 ```
 
 Open `http://localhost:8501` in your browser.
@@ -219,7 +219,7 @@ Open `http://localhost:8501` in your browser.
 ### Run Full Automated Test Suite (`pytest`)
 
 ```powershell
-.\\.venv\\Scripts\\python.exe -m pytest -v
+.\.venv\Scripts\python.exe -m pytest -v
 ```
 
 Latest verified result: **`130 passed, 0 failed, 0 skipped`** (runs completely offline without requiring live Groq or LangSmith API calls).
@@ -227,7 +227,7 @@ Latest verified result: **`130 passed, 0 failed, 0 skipped`** (runs completely o
 ### Run Static Linter (`ruff`)
 
 ```powershell
-.\\.venv\\Scripts\\ruff.exe check .
+.\.venv\Scripts\ruff.exe check .
 ```
 
 Latest verified result: **`All checks passed!` (0 errors)**.
@@ -237,13 +237,13 @@ Latest verified result: **`All checks passed!` (0 errors)**.
 Because `pytest` disables LangSmith tracing automatically, use the dedicated standalone verification module to test real LangSmith trace ingestion (one successful synthetic workflow trace + one controlled failure trace, with automatic rollback/cleanup):
 
 ```powershell
-.\\.venv\\Scripts\\python.exe -m evaluation.verify_langsmith_live
+.\.venv\Scripts\python.exe -m evaluation.verify_langsmith_live
 ```
 
 ### Run Live Groq Verification (Requires `GROQ_API_KEY` in `.env`)
 
 ```powershell
-.\\.venv\\Scripts\\python.exe -m evaluation.verify_groq_live
+.\.venv\Scripts\python.exe -m evaluation.verify_groq_live
 ```
 
 ---
