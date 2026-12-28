@@ -142,8 +142,10 @@ All LangGraph nodes (`dispatcher`, `calling_agent`, `detail_agent`, `rag_agent`,
 
 ### 8.1 Create & Activate Virtual Environment
 
+From the root directory of your cloned `shramii-voice-ai` repository:
+
 ```powershell
-cd C:\Users\sumeet\Desktop\shramii-voice-ai
+cd path\to\shramii-voice-ai
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python --version
@@ -165,6 +167,8 @@ Copy-Item .env.example .env
 ```
 
 Set `GROQ_API_KEY` (required for live Detail Agent extraction and RAG answer generation) and, optionally, `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT=shramii-voice-ai`, and `LANGSMITH_ENDPOINT` (if using AWS US / EU).
+
+When Groq is unavailable (for example, if `GROQ_API_KEY` is unset or an API error occurs), the application uses a conservative rule-based fallback (`SafeFallbackIntentClassifier`) for intent classification. Safety escalation and explicit opt-outs remain active, while ambiguous or uncertain messages may require customer clarification rather than altering an appointment.
 
 ### 8.4 Start PostgreSQL & MongoDB (Docker Compose)
 
@@ -225,7 +229,7 @@ Open `http://localhost:8501` in your browser.
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-Latest verified result: **`196 passed, 0 failed, 0 skipped`** across all 17 test modules (runs completely offline without requiring live Groq or LangSmith API credentials; PostgreSQL tests use rolled-back savepoints and MongoDB test records are cleaned up on teardown).
+Latest verified result: **`196 passed, 0 failed, 0 skipped`** across all 17 test modules. Runs without Groq or LangSmith keys. Requires PostgreSQL and MongoDB to be running, and the knowledge base ingested (section 8.7). PostgreSQL tests use rolled-back savepoints and MongoDB test records are cleaned up on teardown.
 
 ### Run Static Linter (`ruff`)
 
