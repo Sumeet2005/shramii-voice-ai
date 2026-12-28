@@ -117,6 +117,7 @@ class ShramiiWorkflowState(TypedDict, total=False):
     call_result: dict[str, Any] | None
     call_stage: str | None
     call_outcome: dict[str, Any] | None
+    precomputed_intent_classification: dict[str, Any] | None
 
     # Detail Agent outputs (JSON-serialized dicts)
     detail_state: dict[str, Any] | None

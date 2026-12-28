@@ -10,11 +10,14 @@ from langchain_groq import ChatGroq
 from pydantic import BaseModel, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from agents.config import get_app_config
+
 # Preferred Groq models supporting strict JSON Schema structured outputs.
-DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+DEFAULT_GROQ_MODEL = get_app_config().groq_model
 ALTERNATIVE_GROQ_MODEL = "openai/gpt-oss-20b"
-DEFAULT_GROQ_TIMEOUT_SECONDS = 30.0
-DEFAULT_GROQ_MAX_RETRIES = 2
+DEFAULT_GROQ_TEMPERATURE = get_app_config().llm_temperature
+DEFAULT_GROQ_TIMEOUT_SECONDS = get_app_config().groq_timeout_seconds
+DEFAULT_GROQ_MAX_RETRIES = get_app_config().groq_max_retries
 DEFAULT_LANGSMITH_PROJECT = "shramii-voice-ai"
 
 STRICT_JSON_SCHEMA_MODELS: frozenset[str] = frozenset(
@@ -99,17 +102,26 @@ def _get_cached_default_chat_groq(
     )
 
 
+def is_groq_configured(settings: GroqSettings | None = None) -> bool:
+    """Return True when a non-empty GROQ_API_KEY is configured."""
+    cfg = settings or get_groq_settings()
+    return bool(cfg.groq_api_key and cfg.groq_api_key.get_secret_value().strip())
+
+
 def build_chat_groq(
     *,
     settings: GroqSettings | None = None,
-    temperature: float = 0.0,
+    temperature: float | None = None,
 ) -> ChatGroq:
     """Return a configured `ChatGroq` client with sensible timeout and retry limits."""
+    resolved_temp = (
+        DEFAULT_GROQ_TEMPERATURE if temperature is None else float(temperature)
+    )
     if settings is None:
         cfg = get_groq_settings()
         return _get_cached_default_chat_groq(
             cfg.resolve_model(),
-            temperature,
+            resolved_temp,
             cfg.groq_timeout_seconds,
             cfg.groq_max_retries,
         )
@@ -119,7 +131,7 @@ def build_chat_groq(
     return ChatGroq(
         api_key=SecretStr(api_key),
         model=model_name,
-        temperature=temperature,
+        temperature=resolved_temp,
         request_timeout=settings.groq_timeout_seconds,
         max_retries=settings.groq_max_retries,
     )
@@ -129,7 +141,7 @@ def build_structured_groq_runnable(
     schema: type[BaseModel],
     *,
     settings: GroqSettings | None = None,
-    temperature: float = 0.0,
+    temperature: float | None = None,
 ) -> Any:
     """Bind `ChatGroq` to a Pydantic schema using strict json_schema where supported."""
     cfg = settings or get_groq_settings()

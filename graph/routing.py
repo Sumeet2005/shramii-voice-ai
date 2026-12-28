@@ -60,6 +60,9 @@ def route_from_calling_agent(state: ShramiiWorkflowState) -> str:
     if next_action == CallNextAction.ROUTE_TO_RAG_QA:
         return NODE_RAG
 
+    if next_action == CallNextAction.ESCALATE_URGENT_SAFETY:
+        return NODE_DECISION
+
     if next_action in {
         CallNextAction.END_CALL_DO_NOT_CALL,
         CallNextAction.END_CALL_NO_ANSWER,

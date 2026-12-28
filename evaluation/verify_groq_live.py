@@ -27,11 +27,13 @@ from langchain_core.messages import HumanMessage
 from sqlalchemy.orm import Session
 
 from agents.detail_agent import DetailAgent
+from agents.intent_classifier import GroqIntentClassifier
 from agents.llm_config import (
     GroqConfigurationError,
     build_chat_groq,
     get_groq_settings,
 )
+from agents.schemas.calling import CallStage, CustomerIntent
 from agents.schemas.detail import DetailAgentInput
 from database.connection import close_all_connections, get_engine
 from database.enums import PreferredLanguage, VisitStatus
@@ -312,6 +314,94 @@ def verify_end_to_end_langgraph() -> tuple[bool, dict[str, Any]]:
             get_agent_decision_logs_collection().delete_many({"customer_id": created_cust_id})
 
 
+def verify_dynamic_intent_classifier() -> tuple[bool, dict[str, Any]]:
+    """Verify live Groq structured intent, negation, Hindi DNC, safety, and slot classification."""
+    classifier = GroqIntentClassifier()
+    cases = (
+        (
+            "positive_home",
+            "I will be home tomorrow.",
+            CallStage.AWAITING_MENU_CHOICE,
+            VisitStatus.PENDING_CONFIRMATION,
+            "en",
+            {CustomerIntent.CONFIRMATION},
+        ),
+        (
+            "negated_home",
+            "I will not be home tomorrow.",
+            CallStage.AWAITING_MENU_CHOICE,
+            VisitStatus.PENDING_CONFIRMATION,
+            "en",
+            {CustomerIntent.RESCHEDULING, CustomerIntent.CHANGE_OF_MIND},
+        ),
+        (
+            "hindi_dnc",
+            "मुझे दोबारा कॉल न करें।",
+            CallStage.AWAITING_MENU_CHOICE,
+            VisitStatus.PENDING_CONFIRMATION,
+            "hi",
+            {CustomerIntent.DO_NOT_CALL},
+        ),
+        (
+            "safety_smoke",
+            "There is smoke coming from my washing machine.",
+            CallStage.AWAITING_MENU_CHOICE,
+            VisitStatus.PENDING_CONFIRMATION,
+            "en",
+            {CustomerIntent.SAFETY_CONCERN},
+        ),
+        (
+            "slot_request",
+            "Do you have any slot after 3 PM?",
+            CallStage.AWAITING_MENU_CHOICE,
+            VisitStatus.PENDING_CONFIRMATION,
+            "en",
+            {CustomerIntent.RESCHEDULING},
+        ),
+    )
+
+    results: dict[str, Any] = {}
+    all_ok = True
+    for label, msg, stage, status, lang, expected_intents in cases:
+        try:
+            out = classifier.classify(
+                msg,
+                current_stage=stage,
+                current_visit_status=status,
+                preferred_language=lang,
+            )
+            passed = out.intent in expected_intents
+            if label == "safety_smoke":
+                passed = passed and out.safety.is_safety_hazard and out.requires_urgent_human
+            if label == "slot_request":
+                passed = passed and (
+                    out.slot_preference is not None
+                    and out.slot_preference.after_time_24h == "15:00"
+                )
+            if not passed:
+                all_ok = False
+            results[label] = {
+                "passed": passed,
+                "intent": out.intent.value,
+                "polarity": out.polarity.value,
+                "has_negation": out.has_negation,
+                "confidence": out.confidence,
+                "language": out.language,
+                "requires_urgent_human": out.requires_urgent_human,
+                "slot_preference": (
+                    out.slot_preference.model_dump(mode="json")
+                    if out.slot_preference is not None
+                    else None
+                ),
+                "reason": out.reason,
+            }
+        except Exception as exc:
+            all_ok = False
+            results[label] = {"passed": False, "error": _describe_groq_error(exc)}
+
+    return all_ok, results
+
+
 def main() -> int:
     """Execute all live Groq verification checks and print a structured report."""
     try:
@@ -319,19 +409,23 @@ def main() -> int:
         conn_ok, conn_data = verify_connection()
         print(json.dumps({"ok": conn_ok, **conn_data}, indent=2, ensure_ascii=False))
 
-        print("\n=== 2. LIVE DETAIL AGENT STRUCTURED OUTPUT CHECK ===")
+        print("\n=== 2. LIVE DYNAMIC INTENT & SAFETY CLASSIFIER CHECK ===")
+        intent_ok, intent_data = verify_dynamic_intent_classifier()
+        print(json.dumps({"ok": intent_ok, **intent_data}, indent=2, ensure_ascii=False))
+
+        print("\n=== 3. LIVE DETAIL AGENT STRUCTURED OUTPUT CHECK ===")
         detail_ok, detail_data = verify_detail_agent_structured_output()
         print(json.dumps({"ok": detail_ok, **detail_data}, indent=2, ensure_ascii=False))
 
-        print("\n=== 3. LIVE RAG WITH GROQ CHECK ===")
+        print("\n=== 4. LIVE RAG WITH GROQ CHECK ===")
         rag_ok, rag_data = verify_rag_with_groq()
         print(json.dumps({"ok": rag_ok, **rag_data}, indent=2, ensure_ascii=False))
 
-        print("\n=== 4. LIVE END-TO-END LANGGRAPH INTEGRATION CHECK ===")
+        print("\n=== 5. LIVE END-TO-END LANGGRAPH INTEGRATION CHECK ===")
         e2e_ok, e2e_data = verify_end_to_end_langgraph()
         print(json.dumps({"ok": e2e_ok, **e2e_data}, indent=2, ensure_ascii=False))
 
-        overall = conn_ok and detail_ok and rag_ok and e2e_ok
+        overall = conn_ok and intent_ok and detail_ok and rag_ok and e2e_ok
         print(f"\nOVERALL LIVE VERIFICATION: {'PASSED' if overall else 'FAILED'}")
         return 0 if overall else 1
     finally:

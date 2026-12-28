@@ -1,27 +1,53 @@
 """Calling Agent for Shramii Voice AI.
 
-Handles deterministic IVR keypad menus, natural-language customer intent
-classification (do-not-call, unknown questions, post-confirmation change of
-mind), multilingual replies (English, Hindi, Hinglish), and conversation-stage
-transitions. Designed to be stateless and callable as an independent LangGraph
-node in Phase 7.
+Handles deterministic IVR keypad menus, no-answer events, and dynamic
+multilingual natural-language understanding via LangChain + ChatGroq structured
+intent classification (`GroqIntentClassifier`) with a safety-first fallback
+(`SafeFallbackIntentClassifier`).
+
+Deterministic business rules always govern stage transitions, safety escalation,
+Do-Not-Call enforcement, and appointment state changes — the LLM never directly
+modifies appointments or database records.
 """
 
 from __future__ import annotations
 
+import logging
+import os
 import re
 from typing import Any
 
+from agents.config import ShramiiAppConfig, get_app_config
+from agents.intent_classifier import (
+    GroqIntentClassifier,
+    IntentClassifier,
+    SafeFallbackIntentClassifier,
+    assess_safety_fallback,
+    extract_slot_preference_from_text,
+)
+from agents.llm_config import is_groq_configured
 from agents.schemas.calling import (
     CallingAgentInput,
     CallingAgentResult,
     CallNextAction,
     CallStage,
+    CustomerIntent,
+    CustomerIntentClassification,
+    IntentPolarity,
+    SafetyAssessment,
 )
-from database.enums import CallResponseType, PreferredLanguage, VisitStatus, normalize_language
+from database.enums import (
+    CallResponseType,
+    PreferredLanguage,
+    UrgencyLevel,
+    VisitStatus,
+    normalize_language,
+)
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Multilingual Prompt Templates
+# Multilingual Prompt Templates (UI/Voice Interaction Templates, Not Business Data)
 # ---------------------------------------------------------------------------
 
 _GREETING_TEMPLATES: dict[str, str] = {
@@ -132,6 +158,24 @@ _DO_NOT_CALL_REPLIES: dict[str, str] = {
     ),
 }
 
+_SAFETY_ESCALATION_REPLIES: dict[str, str] = {
+    PreferredLanguage.ENGLISH.value: (
+        "I have immediately flagged your report as an urgent appliance safety concern "
+        "for a human specialist. For your safety, please keep the appliance switched off "
+        "and avoid touching or inspecting it until a qualified specialist contacts you."
+    ),
+    PreferredLanguage.HINDI.value: (
+        "मैंने आपकी शिकायत को तत्काल सुरक्षा चिंता के रूप में हमारे मानव विशेषज्ञ के लिए "
+        "चिह्नित कर दिया है। अपनी सुरक्षा के लिए कृपया उपकरण को बंद रखें और विशेषज्ञ से "
+        "संपर्क होने तक इसे न छुएँ।"
+    ),
+    PreferredLanguage.HINGLISH.value: (
+        "Maine aapki report ko turant urgent safety concern ke roop mein human specialist "
+        "ke liye flag kar diya hai. Apni safety ke liye kripya appliance switch off rakhein "
+        "aur specialist ke contact karne tak ise na chhuein."
+    ),
+}
+
 _UNKNOWN_QUESTION_REPLIES: dict[str, str] = {
     PreferredLanguage.ENGLISH.value: (
         "Thank you for your question. I cannot quote repair pricing or service estimates "
@@ -180,81 +224,17 @@ _RESCHEDULE_TIME_ACK_REPLIES: dict[str, str] = {
     ),
 }
 
-
-# ---------------------------------------------------------------------------
-# Natural-Language Detection Patterns (Deterministic, No LLM Hallucination)
-# ---------------------------------------------------------------------------
-
 _KEYPAD_ONLY_PATTERN = re.compile(
     r"^(?:press\s+|option\s+|key\s+|number\s+)?([0-9*#])$",
     re.IGNORECASE,
 )
 
-_DO_NOT_CALL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bdo\s+not\s+call\b", re.IGNORECASE),
-    re.compile(r"\bdon'?t\s+call\b", re.IGNORECASE),
-    re.compile(r"\bdont\s+call\b", re.IGNORECASE),
-    re.compile(r"\bstop\s+calling\b", re.IGNORECASE),
-    re.compile(r"\bnever\s+call\b", re.IGNORECASE),
-    re.compile(r"\bno\s+more\s+calls?\b", re.IGNORECASE),
-    re.compile(r"\bremove\s+my\s+number\b", re.IGNORECASE),
-    re.compile(r"\bopt\s*out\b", re.IGNORECASE),
-    re.compile(r"\bunsubscribe\b", re.IGNORECASE),
-    re.compile(r"\bdnd\b", re.IGNORECASE),
-    re.compile(r"\bcall\s+mat\b", re.IGNORECASE),
-    re.compile(r"\bmat\s+call\b", re.IGNORECASE),
-    re.compile(r"कॉल\s*मत|फोन\s*मत"),
-)
-
-_RECONSIDER_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b(?:will|won'?t|wont|not)\s+be\s+(?:at\s+)?home\b", re.IGNORECASE),
-    re.compile(r"\bnot\s+(?:at\s+)?home\b", re.IGNORECASE),
-    re.compile(r"\b(?:won'?t|wont|not)\s+be\s+available\b", re.IGNORECASE),
-    re.compile(r"\bchange(?:d)?\s+my\s+mind\b", re.IGNORECASE),
-    re.compile(r"\bcan(?:'?t|not)\s+make\s+it\b", re.IGNORECASE),
-    re.compile(r"\bbusy\s+tomorrow\b", re.IGNORECASE),
-    re.compile(r"\bout\s+of\s+town\b", re.IGNORECASE),
-    re.compile(r"\bactually\b.*\b(?:not|no|can'?t|won'?t|busy|leave|away)\b", re.IGNORECASE),
-    re.compile(r"\bghar\s+(?:par|pe)\s+nahi\b", re.IGNORECASE),
-    re.compile(r"घर\s*पर\s*नहीं"),
-)
-
-_QUESTION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\?"),
-    re.compile(r"\bhow\s+much\b", re.IGNORECASE),
-    re.compile(r"\b(?:cost|price|pricing|charges?|fee|fees|estimate|quote)\b", re.IGNORECASE),
-    re.compile(r"\b(?:warranty|guarantee|spare\s+parts?|visiting\s+charge)\b", re.IGNORECASE),
-    re.compile(r"\b(?:kitna|kharcha|paisa|rate)\b", re.IGNORECASE),
-    re.compile(r"कितना|खर्च|चार्ज"),
-)
-
-_CANCEL_NL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bcancel\b", re.IGNORECASE),
-    re.compile(r"\bdon'?t\s+need\s+(?:the\s+)?(?:visit|repair|service)\b", re.IGNORECASE),
-    re.compile(r"\bradd\b", re.IGNORECASE),
-    re.compile(r"रद्द"),
-)
-
-_RESCHEDULE_NL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\breschedule\b", re.IGNORECASE),
-    re.compile(r"\bpostpone\b", re.IGNORECASE),
-    re.compile(r"\banother\s+(?:day|time|slot)\b", re.IGNORECASE),
-    re.compile(r"\bdifferent\s+(?:day|time|slot)\b", re.IGNORECASE),
-    re.compile(r"\bchange\s+(?:the\s+)?(?:date|time|slot|appointment)\b", re.IGNORECASE),
-    re.compile(r"\bshift\s+(?:the\s+)?(?:visit|appointment|time)\b", re.IGNORECASE),
-    re.compile(r"रीशेड्यूल|समय\s*बदल"),
-)
-
-_CONFIRM_NL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bconfirm(?:ed)?\b", re.IGNORECASE),
-    re.compile(r"^(?:yes|yeah|yep|ok|okay|sure|haan|ha|theek\s+hai)\b", re.IGNORECASE),
-    re.compile(r"पुष्टि|हाँ"),
-)
-
-
-def _matches_any(text: str, patterns: tuple[re.Pattern[str], ...]) -> bool:
-    """Return True if any regex pattern matches `text`."""
-    return any(pattern.search(text) for pattern in patterns)
+_URGENCY_RANK: dict[UrgencyLevel, int] = {
+    UrgencyLevel.LOW: 0,
+    UrgencyLevel.MEDIUM: 1,
+    UrgencyLevel.HIGH: 2,
+    UrgencyLevel.CRITICAL: 3,
+}
 
 
 def _extract_keypad_key(pressed_key: str | None, raw_input: str | None) -> str | None:
@@ -269,7 +249,46 @@ def _extract_keypad_key(pressed_key: str | None, raw_input: str | None) -> str |
 
 
 class CallingAgent:
-    """Stateless, deterministic Calling Agent for appointment confirmation calls."""
+    """Calling Agent combining deterministic IVR rules with dynamic intent classification."""
+
+    def __init__(
+        self,
+        *,
+        classifier: IntentClassifier | None = None,
+        config: ShramiiAppConfig | None = None,
+        use_llm: bool | None = None,
+    ) -> None:
+        self._config = config or get_app_config()
+        self._classifier = classifier
+        self._use_llm = use_llm
+        self._fallback_offline = SafeFallbackIntentClassifier(
+            config=self._config,
+            conservative_on_model_error=False,
+        )
+        self._fallback_on_error = SafeFallbackIntentClassifier(
+            config=self._config,
+            conservative_on_model_error=True,
+        )
+
+    def resolve_classifier(self) -> IntentClassifier:
+        """Select injected classifier, live GroqIntentClassifier, or safe offline fallback."""
+        if self._classifier is not None:
+            return self._classifier
+
+        should_use_llm = self._use_llm
+        if should_use_llm is None:
+            in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+            should_use_llm = (not in_pytest) and is_groq_configured()
+
+        if should_use_llm:
+            self._classifier = GroqIntentClassifier(config=self._config)
+            return self._classifier
+
+        return self._fallback_offline
+
+    def _resolve_classifier(self) -> IntentClassifier:
+        """Backward-compatible internal alias for `resolve_classifier`."""
+        return self.resolve_classifier()
 
     def build_greeting(self, language: str | None = None) -> str:
         """Return the localized initial appointment confirmation greeting and menu."""
@@ -313,12 +332,12 @@ class CallingAgent:
         )
 
     def handle_input(self, agent_input: CallingAgentInput) -> CallingAgentResult:
-        """Interpret keypad, no-answer, or natural-language input deterministically."""
+        """Interpret keypad, no-answer, or natural-language input safely."""
         lang = normalize_language(agent_input.language)
         stage = agent_input.current_stage
         raw_text = (agent_input.raw_input or "").strip()
 
-        # 1. No-answer event
+        # 1. No-answer event (deterministic)
         if agent_input.no_answer:
             return CallingAgentResult(
                 response_type=CallResponseType.NO_ANSWER,
@@ -333,7 +352,7 @@ class CallingAgent:
                 reason="Simulated call received no answer; appointment left unchanged.",
             )
 
-        # 2. Deterministic keypad menu handling (no LLM call)
+        # 2. Deterministic keypad menu handling (zero LLM call)
         keypad_key = _extract_keypad_key(agent_input.pressed_key, raw_text)
         if keypad_key is not None:
             return self._handle_keypad(
@@ -343,7 +362,7 @@ class CallingAgent:
                 lang=lang,
             )
 
-        # 3. Natural-language handling
+        # 3. Empty input
         if not raw_text:
             return CallingAgentResult(
                 response_type=CallResponseType.INVALID_KEY,
@@ -358,10 +377,10 @@ class CallingAgent:
                 reason="Empty response received; repeating menu options.",
             )
 
+        # 4. Dynamic natural-language classification + deterministic business policy
         return self._handle_natural_language(
             raw_text=raw_text,
-            stage=stage,
-            visit_status=agent_input.current_visit_status,
+            agent_input=agent_input,
             lang=lang,
         )
 
@@ -433,41 +452,254 @@ class CallingAgent:
             reason=f"Invalid keypad selection '{keypad_key}'; appointment status unchanged.",
         )
 
+    def _classify_message(
+        self,
+        raw_text: str,
+        agent_input: CallingAgentInput,
+        lang: str,
+    ) -> CustomerIntentClassification:
+        """Run the active IntentClassifier (or reuse a validated precomputed result)."""
+        if agent_input.precomputed_classification is not None:
+            return CustomerIntentClassification.model_validate(
+                agent_input.precomputed_classification
+            )
+
+        classifier = self.resolve_classifier()
+        try:
+            classification = classifier.classify(
+                raw_text,
+                current_stage=agent_input.current_stage,
+                current_visit_status=agent_input.current_visit_status,
+                preferred_language=lang,
+                appliance_type=agent_input.appliance_type,
+                conversation_context=agent_input.conversation_context,
+            )
+            return CustomerIntentClassification.model_validate(classification)
+        except Exception as exc:
+            logger.warning(
+                "Primary intent classifier '%s' failed (%s); engaging safe fallback.",
+                getattr(classifier, "classifier_name", type(classifier).__name__),
+                type(exc).__name__,
+            )
+            return self._fallback_on_error.classify(
+                raw_text,
+                current_stage=agent_input.current_stage,
+                current_visit_status=agent_input.current_visit_status,
+                preferred_language=lang,
+                appliance_type=agent_input.appliance_type,
+                conversation_context=agent_input.conversation_context,
+            )
+
+    def _merge_safety_assessment(
+        self,
+        raw_text: str,
+        classification: CustomerIntentClassification,
+    ) -> SafetyAssessment:
+        """Cross-validate LLM safety output with deterministic safety-net checks."""
+        fallback_safety = assess_safety_fallback(raw_text, config=self._config)
+        llm_safety = classification.safety
+
+        merged_flags: list[str] = []
+        for flag in (*llm_safety.hazard_types, *fallback_safety.hazard_types):
+            if flag and flag not in merged_flags:
+                merged_flags.append(flag)
+
+        is_hazard = bool(
+            fallback_safety.is_safety_hazard
+            or (
+                (
+                    llm_safety.is_safety_hazard
+                    or classification.intent == CustomerIntent.SAFETY_CONCERN
+                    or classification.requires_urgent_human
+                )
+                and max(llm_safety.confidence, classification.confidence)
+                >= self._config.safety_min_confidence
+            )
+        )
+        if not is_hazard:
+            return SafetyAssessment()
+
+        policy = self._config.safety_policy
+        urgency = llm_safety.urgency_level
+        if _URGENCY_RANK[fallback_safety.urgency_level] > _URGENCY_RANK[urgency]:
+            urgency = fallback_safety.urgency_level
+        if any(f in policy.critical_hazard_types for f in merged_flags):
+            urgency = UrgencyLevel.CRITICAL
+        elif urgency == UrgencyLevel.LOW:
+            urgency = UrgencyLevel.HIGH
+
+        if not merged_flags:
+            merged_flags = ["urgent_safety"]
+
+        return SafetyAssessment(
+            is_safety_hazard=True,
+            hazard_types=merged_flags,
+            urgency_level=urgency,
+            confidence=max(
+                llm_safety.confidence,
+                fallback_safety.confidence,
+                classification.confidence,
+            ),
+            reason=llm_safety.reason or fallback_safety.reason or classification.reason,
+        )
+
     def _handle_natural_language(
         self,
         *,
         raw_text: str,
-        stage: CallStage,
-        visit_status: VisitStatus,
+        agent_input: CallingAgentInput,
         lang: str,
     ) -> CallingAgentResult:
-        """Classify natural-language responses deterministically without fabricating prices."""
-        # Priority 1: Do-not-call request (always respected regardless of stage)
-        if _matches_any(raw_text, _DO_NOT_CALL_PATTERNS):
+        """Apply deterministic business policy over validated dynamic intent output."""
+        stage = agent_input.current_stage
+        visit_status = agent_input.current_visit_status
+        classification = self._classify_message(raw_text, agent_input, lang)
+        reply_lang = normalize_language(classification.language or lang)
+
+        # ------------------------------------------------------------------
+        # Policy 1: Urgent Safety Hazard (bypasses confirmation at ANY stage)
+        # ------------------------------------------------------------------
+        safety = self._merge_safety_assessment(raw_text, classification)
+        if safety.is_safety_hazard:
+            classification = classification.model_copy(
+                update={
+                    "safety": safety,
+                    "requires_urgent_human": True,
+                }
+            )
             return CallingAgentResult(
-                response_type=CallResponseType.DO_NOT_CALL,
-                reply_message=_DO_NOT_CALL_REPLIES[lang],
-                language=lang,
+                response_type=CallResponseType.OTHER,
+                reply_message=_SAFETY_ESCALATION_REPLIES[reply_lang],
+                language=reply_lang,
                 pressed_key=None,
                 raw_input=raw_text,
                 previous_stage=stage,
-                next_stage=CallStage.DO_NOT_CALL,
-                next_action=CallNextAction.END_CALL_DO_NOT_CALL,
+                next_stage=CallStage.ESCALATED,
+                next_action=CallNextAction.ESCALATE_URGENT_SAFETY,
                 target_visit_status=None,
-                should_mark_do_not_call=True,
-                reason="Customer opted out of future automated calls (do_not_call=True).",
+                should_release_slot=False,
+                requires_human=True,
+                urgency_level=safety.urgency_level,
+                safety_flags=list(safety.hazard_types),
+                intent_classification=classification,
+                reason=(
+                    f"Urgent appliance safety concern detected ({', '.join(safety.hazard_types)}); "
+                    "bypassing confirmation flow for immediate human specialist review."
+                ),
             )
 
-        # Priority 2: Post-confirmation change of mind
+        # ------------------------------------------------------------------
+        # Policy 2: Do Not Call (explicit opt-out vs uncertain clarification)
+        # ------------------------------------------------------------------
+        if classification.intent == CustomerIntent.DO_NOT_CALL:
+            dnc_explicit = bool(classification.extracted_entities.get("dnc_explicit", True))
+            if (
+                dnc_explicit
+                and not classification.requires_clarification
+                and classification.confidence >= self._config.dnc_min_confidence
+            ):
+                return CallingAgentResult(
+                    response_type=CallResponseType.DO_NOT_CALL,
+                    reply_message=_DO_NOT_CALL_REPLIES[reply_lang],
+                    language=reply_lang,
+                    pressed_key=None,
+                    raw_input=raw_text,
+                    previous_stage=stage,
+                    next_stage=CallStage.DO_NOT_CALL,
+                    next_action=CallNextAction.END_CALL_DO_NOT_CALL,
+                    target_visit_status=None,
+                    should_mark_do_not_call=True,
+                    intent_classification=classification,
+                    reason=(
+                        "Customer explicitly opted out of automated calls "
+                        f"(confidence={classification.confidence:.2f}, do_not_call=True)."
+                    ),
+                )
+
+            clarify_msg = (
+                classification.clarification_question
+                or SafeFallbackIntentClassifier._dnc_clarification_prompt(reply_lang)
+            )
+            return CallingAgentResult(
+                response_type=CallResponseType.OTHER,
+                reply_message=clarify_msg,
+                language=reply_lang,
+                pressed_key=None,
+                raw_input=raw_text,
+                previous_stage=stage,
+                next_stage=stage,
+                next_action=CallNextAction.WAIT_FOR_CUSTOMER,
+                target_visit_status=None,
+                requires_clarification=True,
+                intent_classification=classification,
+                reason=(
+                    "Uncertain Do-Not-Call phrasing; requesting explicit opt-out "
+                    "confirmation without silently ignoring or guessing."
+                ),
+            )
+
+        # ------------------------------------------------------------------
+        # Policy 3: Insufficient Confidence / Ambiguous Intent -> Clarify
+        # ------------------------------------------------------------------
+        is_low_confidence = classification.confidence < self._config.intent_min_confidence
+        if classification.intent == CustomerIntent.AMBIGUOUS or is_low_confidence:
+            clarify_msg = (
+                classification.clarification_question
+                or SafeFallbackIntentClassifier._general_clarification_prompt(reply_lang)
+            )
+            return CallingAgentResult(
+                response_type=CallResponseType.OTHER,
+                reply_message=clarify_msg,
+                language=reply_lang,
+                pressed_key=None,
+                raw_input=raw_text,
+                previous_stage=stage,
+                next_stage=stage,
+                next_action=CallNextAction.WAIT_FOR_CUSTOMER,
+                target_visit_status=None,
+                requires_clarification=True,
+                intent_classification=classification,
+                reason=(
+                    f"Intent confidence insufficient ({classification.confidence:.2f} < "
+                    f"{self._config.intent_min_confidence:.2f}) or ambiguous; "
+                    "requesting clarification without changing appointment."
+                ),
+            )
+
+        # ------------------------------------------------------------------
+        # Policy 4: Service / Pricing Question -> Grounded RAG
+        # ------------------------------------------------------------------
+        if classification.intent == CustomerIntent.QUESTION:
+            return CallingAgentResult(
+                response_type=CallResponseType.CUSTOMER_QUESTION,
+                reply_message=_UNKNOWN_QUESTION_REPLIES[reply_lang],
+                language=reply_lang,
+                pressed_key=None,
+                raw_input=raw_text,
+                previous_stage=stage,
+                next_stage=CallStage.RAG_QUESTION_ROUTED,
+                next_action=CallNextAction.ROUTE_TO_RAG_QA,
+                target_visit_status=None,
+                requires_rag=True,
+                intent_classification=classification,
+                reason="Customer asked a service/pricing question; routed to grounded RAG.",
+            )
+
+        # Extract any structured slot preference (LLM-provided or fallback parser).
+        slot_pref = classification.slot_preference or extract_slot_preference_from_text(raw_text)
         post_confirmation = (
             visit_status == VisitStatus.CONFIRMED or stage == CallStage.DETAIL_COLLECTION
         )
+
+        # ------------------------------------------------------------------
+        # Policy 5: Post-Confirmation Change of Mind / Cancellation / Reschedule
+        # ------------------------------------------------------------------
         if post_confirmation:
-            if _matches_any(raw_text, _CANCEL_NL_PATTERNS):
+            if classification.intent == CustomerIntent.CANCELLATION:
                 return CallingAgentResult(
                     response_type=CallResponseType.CANCELLATION,
-                    reply_message=_CANCEL_REPLIES[lang],
-                    language=lang,
+                    reply_message=_CANCEL_REPLIES[reply_lang],
+                    language=reply_lang,
                     pressed_key=None,
                     raw_input=raw_text,
                     previous_stage=stage,
@@ -476,18 +708,20 @@ class CallingAgent:
                     target_visit_status=VisitStatus.CANCELLED,
                     should_release_slot=True,
                     requires_reconsideration=True,
+                    intent_classification=classification,
                     reason=(
                         "Customer cancelled after prior confirmation; preserving audit trail "
                         "and releasing slot."
                     ),
                 )
-            if _matches_any(raw_text, _RECONSIDER_PATTERNS) or _matches_any(
-                raw_text, _RESCHEDULE_NL_PATTERNS
-            ):
+            if classification.intent in {
+                CustomerIntent.CHANGE_OF_MIND,
+                CustomerIntent.RESCHEDULING,
+            }:
                 return CallingAgentResult(
                     response_type=CallResponseType.RESCHEDULING,
-                    reply_message=_RECONSIDER_RESCHEDULE_REPLIES[lang],
-                    language=lang,
+                    reply_message=_RECONSIDER_RESCHEDULE_REPLIES[reply_lang],
+                    language=reply_lang,
                     pressed_key=None,
                     raw_input=raw_text,
                     previous_stage=stage,
@@ -496,64 +730,23 @@ class CallingAgent:
                     target_visit_status=VisitStatus.RESCHEDULE_REQUESTED,
                     should_release_slot=False,
                     requires_reconsideration=True,
+                    slot_preference=slot_pref,
+                    intent_classification=classification,
                     reason=(
-                        "Customer changed mind after confirmation; flagged for reconsideration "
-                        "and routed to rescheduling while preserving original slot."
+                        "Customer changed mind or became unavailable after confirmation; "
+                        "flagged for reconsideration and routed to rescheduling while "
+                        "preserving original slot."
                     ),
                 )
 
-        # Priority 3: Unknown customer question (e.g., repair cost/pricing -> RAG workflow)
-        if _matches_any(raw_text, _QUESTION_PATTERNS):
-            return CallingAgentResult(
-                response_type=CallResponseType.CUSTOMER_QUESTION,
-                reply_message=_UNKNOWN_QUESTION_REPLIES[lang],
-                language=lang,
-                pressed_key=None,
-                raw_input=raw_text,
-                previous_stage=stage,
-                next_stage=CallStage.RAG_QUESTION_ROUTED,
-                next_action=CallNextAction.ROUTE_TO_RAG_QA,
-                target_visit_status=None,
-                requires_rag=True,
-                reason="Customer asked an external service/pricing question; routed to RAG.",
-            )
-
-        # Priority 4: Preferred reschedule time follow-up
-        if stage == CallStage.AWAITING_RESCHEDULE_TIME:
-            if _matches_any(raw_text, _CANCEL_NL_PATTERNS):
-                return CallingAgentResult(
-                    response_type=CallResponseType.CANCELLATION,
-                    reply_message=_CANCEL_REPLIES[lang],
-                    language=lang,
-                    pressed_key=None,
-                    raw_input=raw_text,
-                    previous_stage=stage,
-                    next_stage=CallStage.CANCELLED,
-                    next_action=CallNextAction.TRIGGER_WAITING_LIST_ALLOCATION,
-                    target_visit_status=VisitStatus.CANCELLED,
-                    should_release_slot=True,
-                    reason="Customer chose to cancel during rescheduling.",
-                )
-            return CallingAgentResult(
-                response_type=CallResponseType.RESCHEDULING,
-                reply_message=_RESCHEDULE_TIME_ACK_REPLIES[lang],
-                language=lang,
-                pressed_key=None,
-                raw_input=raw_text,
-                previous_stage=stage,
-                next_stage=CallStage.AWAITING_RESCHEDULE_TIME,
-                next_action=CallNextAction.COLLECT_RESCHEDULE_PREFERENCE,
-                target_visit_status=None,
-                should_release_slot=False,
-                reason="Captured customer's preferred reschedule date/time text.",
-            )
-
-        # Priority 5: Direct natural-language cancel / reschedule / confirm intents
-        if _matches_any(raw_text, _CANCEL_NL_PATTERNS):
+        # ------------------------------------------------------------------
+        # Policy 6: Cancellation
+        # ------------------------------------------------------------------
+        if classification.intent == CustomerIntent.CANCELLATION:
             return CallingAgentResult(
                 response_type=CallResponseType.CANCELLATION,
-                reply_message=_CANCEL_REPLIES[lang],
-                language=lang,
+                reply_message=_CANCEL_REPLIES[reply_lang],
+                language=reply_lang,
                 pressed_key=None,
                 raw_input=raw_text,
                 previous_stage=stage,
@@ -561,31 +754,110 @@ class CallingAgent:
                 next_action=CallNextAction.TRIGGER_WAITING_LIST_ALLOCATION,
                 target_visit_status=VisitStatus.CANCELLED,
                 should_release_slot=True,
+                intent_classification=classification,
                 reason="Customer requested cancellation in natural language.",
             )
 
-        if _matches_any(raw_text, _RESCHEDULE_NL_PATTERNS) or _matches_any(
-            raw_text, _RECONSIDER_PATTERNS
-        ):
+        # ------------------------------------------------------------------
+        # Policy 7: Rescheduling / Natural-Language Slot Requests / Change of Mind
+        # ------------------------------------------------------------------
+        if classification.intent in {
+            CustomerIntent.RESCHEDULING,
+            CustomerIntent.CHANGE_OF_MIND,
+        }:
+            if (
+                slot_pref is not None
+                and slot_pref.is_ambiguous
+                and classification.requires_clarification
+            ):
+                clarify_msg = (
+                    classification.clarification_question
+                    or SafeFallbackIntentClassifier._time_clarification_prompt(reply_lang)
+                )
+                return CallingAgentResult(
+                    response_type=CallResponseType.RESCHEDULING,
+                    reply_message=clarify_msg,
+                    language=reply_lang,
+                    pressed_key=None,
+                    raw_input=raw_text,
+                    previous_stage=stage,
+                    next_stage=CallStage.AWAITING_RESCHEDULE_TIME,
+                    next_action=CallNextAction.WAIT_FOR_CUSTOMER,
+                    target_visit_status=(
+                        None
+                        if stage == CallStage.AWAITING_RESCHEDULE_TIME
+                        else VisitStatus.RESCHEDULE_REQUESTED
+                    ),
+                    should_release_slot=False,
+                    requires_clarification=True,
+                    slot_preference=slot_pref,
+                    intent_classification=classification,
+                    reason=(
+                        "Customer requested rescheduling with an ambiguous time preference; "
+                        "asking for a clearer time window before changing any slot."
+                    ),
+                )
+
+            in_reschedule_followup = stage == CallStage.AWAITING_RESCHEDULE_TIME
+            has_slot_pref = slot_pref is not None and slot_pref.has_any_constraint()
+            reply = (
+                _RESCHEDULE_TIME_ACK_REPLIES[reply_lang]
+                if (in_reschedule_followup or has_slot_pref)
+                else _RESCHEDULE_REPLIES[reply_lang]
+            )
             return CallingAgentResult(
                 response_type=CallResponseType.RESCHEDULING,
-                reply_message=_RESCHEDULE_REPLIES[lang],
-                language=lang,
+                reply_message=reply,
+                language=reply_lang,
                 pressed_key=None,
                 raw_input=raw_text,
                 previous_stage=stage,
                 next_stage=CallStage.AWAITING_RESCHEDULE_TIME,
                 next_action=CallNextAction.COLLECT_RESCHEDULE_PREFERENCE,
-                target_visit_status=VisitStatus.RESCHEDULE_REQUESTED,
+                target_visit_status=(
+                    None if in_reschedule_followup else VisitStatus.RESCHEDULE_REQUESTED
+                ),
                 should_release_slot=False,
-                reason="Customer requested rescheduling in natural language.",
+                slot_preference=slot_pref,
+                intent_classification=classification,
+                reason=(
+                    "Captured customer's natural-language reschedule slot preference "
+                    "for database availability matching."
+                    if has_slot_pref
+                    else "Customer requested rescheduling in natural language."
+                ),
             )
 
-        if _matches_any(raw_text, _CONFIRM_NL_PATTERNS):
+        # ------------------------------------------------------------------
+        # Policy 8: Affirmative Confirmation (Negation Guard Enforced!)
+        # ------------------------------------------------------------------
+        if classification.intent == CustomerIntent.CONFIRMATION:
+            if classification.has_negation or classification.polarity == IntentPolarity.NEGATIVE:
+                clarify_msg = (
+                    classification.clarification_question
+                    or SafeFallbackIntentClassifier._general_clarification_prompt(reply_lang)
+                )
+                return CallingAgentResult(
+                    response_type=CallResponseType.OTHER,
+                    reply_message=clarify_msg,
+                    language=reply_lang,
+                    pressed_key=None,
+                    raw_input=raw_text,
+                    previous_stage=stage,
+                    next_stage=stage,
+                    next_action=CallNextAction.WAIT_FOR_CUSTOMER,
+                    target_visit_status=None,
+                    requires_clarification=True,
+                    intent_classification=classification,
+                    reason=(
+                        "Refused to confirm because negation/negative polarity was detected; "
+                        "requesting explicit clarification."
+                    ),
+                )
             return CallingAgentResult(
                 response_type=CallResponseType.CONFIRMATION,
-                reply_message=_CONFIRM_REPLIES[lang],
-                language=lang,
+                reply_message=_CONFIRM_REPLIES[reply_lang],
+                language=reply_lang,
                 pressed_key=None,
                 raw_input=raw_text,
                 previous_stage=stage,
@@ -593,29 +865,37 @@ class CallingAgent:
                 next_action=CallNextAction.PROCEED_TO_DETAIL_COLLECTION,
                 target_visit_status=VisitStatus.CONFIRMED,
                 should_release_slot=False,
+                intent_classification=classification,
                 reason="Customer confirmed visit in natural language.",
             )
 
-        # Fallback: record as OTHER and repeat menu choices
+        # ------------------------------------------------------------------
+        # Policy 9: Fallback OTHER -> Repeat menu options safely
+        # ------------------------------------------------------------------
         return CallingAgentResult(
             response_type=CallResponseType.OTHER,
-            reply_message=self.build_other_reply(lang),
-            language=lang,
+            reply_message=self.build_other_reply(reply_lang),
+            language=reply_lang,
             pressed_key=None,
             raw_input=raw_text,
             previous_stage=stage,
             next_stage=stage,
             next_action=CallNextAction.WAIT_FOR_CUSTOMER,
             target_visit_status=None,
+            intent_classification=classification,
             reason="Recorded unrecognized natural-language input and repeated menu choices.",
         )
 
 
-def calling_agent_node(state: dict[str, Any]) -> dict[str, Any]:
+def calling_agent_node(
+    state: dict[str, Any],
+    *,
+    agent: CallingAgent | None = None,
+) -> dict[str, Any]:
     """LangGraph-compatible node entrypoint wrapping `CallingAgent.handle_input`."""
-    agent = CallingAgent()
+    active_agent = agent or CallingAgent()
     agent_input = CallingAgentInput.model_validate(state)
-    result = agent.handle_input(agent_input)
+    result = active_agent.handle_input(agent_input)
     return {
         "calling_result": result.model_dump(mode="python"),
         "current_stage": result.next_stage,
@@ -623,6 +903,8 @@ def calling_agent_node(state: dict[str, Any]) -> dict[str, Any]:
         "reply_message": result.reply_message,
         "requires_rag": result.requires_rag,
         "requires_reconsideration": result.requires_reconsideration,
+        "requires_human": result.requires_human,
+        "safety_flags": result.safety_flags,
         "should_release_slot": result.should_release_slot,
         "should_mark_do_not_call": result.should_mark_do_not_call,
     }

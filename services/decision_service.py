@@ -22,6 +22,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from agents.decision_agent import DecisionAgent
+from agents.intent_classifier import extract_slot_preference_from_text
 from agents.schemas.decision import (
     DecisionInput,
     DecisionNextAction,
@@ -51,6 +52,7 @@ from services.scheduler import (
     allocate_best_waiting_list_customer,
     build_technician_schedule,
     find_available_slots,
+    match_available_slots_for_preference,
     release_slot,
     reschedule_visit,
 )
@@ -84,9 +86,11 @@ class DecisionService:
         agent: DecisionAgent | None = None,
         *,
         log_decisions_to_mongo: bool = True,
+        reference_date: date | None = None,
     ) -> None:
         self._agent = agent or DecisionAgent()
         self._log_decisions_to_mongo = log_decisions_to_mongo
+        self._reference_date = reference_date
 
     def execute_decision(
         self,
@@ -117,15 +121,40 @@ class DecisionService:
             if enriched_input.current_slot_id is None:
                 enriched_input.current_slot_id = visit.slot_id
 
-            # Populate compatible open slots automatically for rescheduling evaluation.
+            # Populate compatible open slots automatically for rescheduling evaluation,
+            # honoring any natural-language slot preference against live DB availability.
             if self._needs_reschedule_alternatives(enriched_input) and (
                 not enriched_input.available_alternative_slots
             ):
-                enriched_input.available_alternative_slots = find_available_slots(
-                    service_date,
-                    appliance_type=visit.appliance_type,
-                    session=db,
-                )
+                slot_pref = enriched_input.requested_slot_preference
+                if slot_pref is None and enriched_input.calling_agent_result is not None:
+                    slot_pref = enriched_input.calling_agent_result.slot_preference
+                if slot_pref is None and visit.preferred_time_text:
+                    slot_pref = extract_slot_preference_from_text(visit.preferred_time_text)
+                enriched_input.requested_slot_preference = slot_pref
+
+                if slot_pref is not None and slot_pref.has_any_constraint():
+                    match_res = match_available_slots_for_preference(
+                        service_date=service_date,
+                        appliance_type=visit.appliance_type,
+                        slot_preference=slot_pref,
+                        exclude_slot_id=visit.slot_id,
+                        reference_date=self._reference_date,
+                        session=db,
+                    )
+                    enriched_input.service_date = match_res.requested_date
+                    if match_res.matched_slots:
+                        enriched_input.available_alternative_slots = match_res.matched_slots
+                        enriched_input.requested_slot_unavailable = False
+                    else:
+                        enriched_input.available_alternative_slots = match_res.alternative_slots
+                        enriched_input.requested_slot_unavailable = True
+                else:
+                    enriched_input.available_alternative_slots = find_available_slots(
+                        service_date,
+                        appliance_type=visit.appliance_type,
+                        session=db,
+                    )
 
             preliminary = self._agent.evaluate(enriched_input)
             final_result = self._apply_business_action(

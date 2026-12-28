@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from agents.config import get_app_config
 from agents.detail_agent import detect_safety_signals
+from agents.schemas.calling import CallNextAction
 from agents.schemas.decision import (
     DecisionInput,
     DecisionNextAction,
@@ -22,8 +24,12 @@ from agents.schemas.decision import (
 from agents.schemas.detail import DetailNextAction
 from database.enums import CallResponseType, UrgencyLevel, VisitStatus
 
-MAX_INVALID_ATTEMPTS_BEFORE_ESCALATION = 3
-MAX_CLARIFICATION_ATTEMPTS_BEFORE_ESCALATION = 2
+MAX_INVALID_ATTEMPTS_BEFORE_ESCALATION = (
+    get_app_config().max_invalid_attempts_before_escalation
+)
+MAX_CLARIFICATION_ATTEMPTS_BEFORE_ESCALATION = (
+    get_app_config().max_clarification_attempts_before_escalation
+)
 
 
 class DecisionAgent:
@@ -316,13 +322,40 @@ class DecisionAgent:
                 )
 
             alternatives = list(decision_input.available_alternative_slots)
+            pref = decision_input.requested_slot_preference or (
+                calling.slot_preference if calling is not None else None
+            )
+            pref_label = (
+                pref.raw_time_expression
+                if pref is not None and pref.raw_time_expression
+                else None
+            )
             if alternatives:
-                return DecisionResult(
-                    decision=DecisionType.OFFER_RESCHEDULE_SLOTS,
-                    decision_reason=(
+                if decision_input.requested_slot_unavailable:
+                    reason_text = (
+                        f"Requested slot preference ({pref_label or 'selected window'}) "
+                        f"is unavailable; offering {len(alternatives)} compatible open "
+                        "alternative slot(s) while preserving original slot."
+                    )
+                elif pref is not None and pref.has_any_constraint():
+                    reason_text = (
+                        f"Found {len(alternatives)} compatible open slot(s) matching "
+                        f"requested preference ({pref_label or 'specified window'}); "
+                        "preserving original slot until replacement is accepted."
+                    )
+                else:
+                    reason_text = (
                         f"Found {len(alternatives)} compatible open slot(s) for rescheduling; "
                         "preserving original slot until replacement is accepted."
-                    ),
+                    )
+                meta: dict[str, Any] = {
+                    "requested_slot_unavailable": decision_input.requested_slot_unavailable,
+                }
+                if pref is not None:
+                    meta["requested_slot_preference"] = pref.model_dump(mode="json")
+                return DecisionResult(
+                    decision=DecisionType.OFFER_RESCHEDULE_SLOTS,
+                    decision_reason=reason_text,
                     customer_id=decision_input.customer_id,
                     visit_id=decision_input.visit_id,
                     assigned_slot_id=decision_input.current_slot_id,
@@ -330,11 +363,18 @@ class DecisionAgent:
                     urgency_level=UrgencyLevel.LOW,
                     alternative_slots=alternatives,
                     next_action=DecisionNextAction.PRESENT_ALTERNATIVE_SLOTS,
+                    execution_metadata=meta,
                 )
 
+            date_label = (
+                f" on {decision_input.service_date.isoformat()}"
+                if decision_input.service_date is not None
+                else ""
+            )
             reason = (
-                "No compatible available technician slot exists for customer's reschedule "
-                "request; escalating to human coordinator while preserving existing slot."
+                f"No compatible available technician slot exists{date_label} for the customer's "
+                "reschedule request; preserving original booking and asking for another "
+                "preferred date or human coordination."
             )
             escalation = HumanEscalation(
                 customer_id=decision_input.customer_id,
@@ -343,11 +383,19 @@ class DecisionAgent:
                 urgency_level=UrgencyLevel.MEDIUM,
                 reason=reason,
                 recommended_human_action=(
-                    "Coordinate alternate technician capacity or future date with customer."
+                    "Confirm with the customer which alternate date they prefer before "
+                    "offering or reserving slots on another date."
                 ),
                 original_customer_message=original_message,
                 trace_id=decision_input.trace_id,
             )
+            no_slot_meta: dict[str, Any] = {
+                "requested_slot_unavailable": True,
+            }
+            if decision_input.service_date is not None:
+                no_slot_meta["requested_date"] = decision_input.service_date.isoformat()
+            if pref is not None:
+                no_slot_meta["requested_slot_preference"] = pref.model_dump(mode="json")
             return DecisionResult(
                 decision=DecisionType.ESCALATE_TO_HUMAN,
                 decision_reason=reason,
@@ -360,6 +408,7 @@ class DecisionAgent:
                 human_handoff_reason=reason,
                 human_escalation=escalation,
                 next_action=DecisionNextAction.ROUTE_TO_HUMAN_QUEUE,
+                execution_metadata=no_slot_meta,
             )
 
         # ------------------------------------------------------------------
@@ -548,6 +597,23 @@ class DecisionAgent:
         flags: list[str] = []
         urgency = UrgencyLevel.LOW
 
+        calling = decision_input.calling_agent_result
+        if calling is not None:
+            for flag in calling.safety_flags:
+                if flag not in flags:
+                    flags.append(flag)
+            if (
+                calling.next_action == CallNextAction.ESCALATE_URGENT_SAFETY
+                and not flags
+            ):
+                flags.append("urgent_safety")
+            if flags:
+                urgency = (
+                    UrgencyLevel.CRITICAL
+                    if calling.urgency_level == UrgencyLevel.CRITICAL
+                    else UrgencyLevel.HIGH
+                )
+
         detail = decision_input.detail_agent_result
         if detail is not None:
             for flag in detail.extraction.safety_flags:
@@ -569,12 +635,15 @@ class DecisionAgent:
         if (
             rag is not None
             and rag.requires_human
-            and rag.urgency_level == UrgencyLevel.CRITICAL
+            and rag.urgency_level in {UrgencyLevel.HIGH, UrgencyLevel.CRITICAL}
             and "safety" in (rag.handoff_reason or "").lower()
         ):
             if "urgent_safety" not in flags:
                 flags.append("urgent_safety")
-            urgency = UrgencyLevel.CRITICAL
+            if rag.urgency_level == UrgencyLevel.CRITICAL or urgency == UrgencyLevel.CRITICAL:
+                urgency = UrgencyLevel.CRITICAL
+            else:
+                urgency = UrgencyLevel.HIGH
 
         text_parts = [original_message or "", *decision_input.conversation_context]
         detected_flags, detected_urgency = detect_safety_signals(" ".join(text_parts))

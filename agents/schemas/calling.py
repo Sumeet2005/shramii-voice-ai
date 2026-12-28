@@ -5,8 +5,9 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime, time
 from enum import StrEnum
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from database.connection import now_ist
 from database.enums import (
@@ -14,7 +15,9 @@ from database.enums import (
     CommunicationChannel,
     PreferredLanguage,
     SpeakerRole,
+    UrgencyLevel,
     VisitStatus,
+    normalize_language,
 )
 from database.mongodb import TranscriptMessage
 
@@ -27,6 +30,7 @@ class CallStage(StrEnum):
     DETAIL_COLLECTION = "detail_collection"
     AWAITING_RESCHEDULE_TIME = "awaiting_reschedule_time"
     RAG_QUESTION_ROUTED = "rag_question_routed"
+    ESCALATED = "escalated"
     CANCELLED = "cancelled"
     DO_NOT_CALL = "do_not_call"
     NO_ANSWER = "no_answer"
@@ -41,9 +45,140 @@ class CallNextAction(StrEnum):
     TRIGGER_WAITING_LIST_ALLOCATION = "trigger_waiting_list_allocation"
     COLLECT_RESCHEDULE_PREFERENCE = "collect_reschedule_preference"
     ROUTE_TO_RAG_QA = "route_to_rag_qa"
+    ESCALATE_URGENT_SAFETY = "escalate_urgent_safety"
     END_CALL_DO_NOT_CALL = "end_call_do_not_call"
     END_CALL_NO_ANSWER = "end_call_no_answer"
     END_CALL_CANCELLED = "end_call_cancelled"
+
+
+class CustomerIntent(StrEnum):
+    """Dynamic semantic intent categories understood by the Calling Agent."""
+
+    CONFIRMATION = "confirmation"
+    CANCELLATION = "cancellation"
+    RESCHEDULING = "rescheduling"
+    CHANGE_OF_MIND = "change_of_mind"
+    DO_NOT_CALL = "do_not_call"
+    QUESTION = "question"
+    SAFETY_CONCERN = "safety_concern"
+    AMBIGUOUS = "ambiguous"
+    OTHER = "other"
+
+
+class IntentPolarity(StrEnum):
+    """Semantic polarity of a customer's utterance."""
+
+    AFFIRMATIVE = "affirmative"
+    NEGATIVE = "negative"
+    NEUTRAL = "neutral"
+    UNCERTAIN = "uncertain"
+
+
+class SlotPreferenceEntities(BaseModel):
+    """Structured date/time slot preference extracted from natural language.
+
+    Contains only customer-expressed constraints — never hardcoded slot IDs or
+    fabricated technician availability.
+    """
+
+    model_config = ConfigDict(use_enum_values=False)
+
+    relative_date: str | None = Field(
+        default=None,
+        description="Normalized relative date cue: 'today', 'tomorrow', 'day_after_tomorrow', etc.",
+    )
+    explicit_date_iso: str | None = Field(
+        default=None,
+        description="Explicit YYYY-MM-DD date if named by the customer, else None.",
+    )
+    time_of_day: str | None = Field(
+        default=None,
+        description="Normalized time-of-day window: 'morning', 'afternoon', 'evening', or None.",
+    )
+    exact_time_24h: str | None = Field(
+        default=None,
+        description="Requested clock time in 24-hour 'HH:MM' format if stated, else None.",
+    )
+    after_time_24h: str | None = Field(
+        default=None,
+        description=(
+            "Lower-bound clock time in 24-hour 'HH:MM' format (e.g. 'after 3 PM' -> '15:00')."
+        ),
+    )
+    before_time_24h: str | None = Field(
+        default=None,
+        description=(
+            "Upper-bound clock time in 24-hour 'HH:MM' format (e.g. 'before noon' -> '12:00')."
+        ),
+    )
+    raw_time_expression: str | None = Field(
+        default=None,
+        description="Customer's original date/time wording preserved verbatim.",
+    )
+    is_ambiguous: bool = Field(
+        default=False,
+        description="True when the date/time wording is hedged or too vague to match a slot.",
+    )
+
+    def has_any_constraint(self) -> bool:
+        """Return True if at least one concrete date or time preference was captured."""
+        return bool(
+            self.relative_date
+            or self.explicit_date_iso
+            or self.time_of_day
+            or self.exact_time_24h
+            or self.after_time_24h
+            or self.before_time_24h
+        )
+
+
+class SafetyAssessment(BaseModel):
+    """Context-aware appliance safety hazard evaluation."""
+
+    model_config = ConfigDict(use_enum_values=False)
+
+    is_safety_hazard: bool = False
+    hazard_types: list[str] = Field(default_factory=list)
+    urgency_level: UrgencyLevel = Field(default=UrgencyLevel.LOW)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    reason: str | None = None
+
+    @field_validator("hazard_types", mode="before")
+    @classmethod
+    def _normalize_hazard_types(cls, value: Any) -> list[str]:
+        if not value:
+            return []
+        seen: list[str] = []
+        for item in value:
+            cleaned = str(item).strip().lower().replace(" ", "_")
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+        return seen
+
+
+class CustomerIntentClassification(BaseModel):
+    """Validated structured intent classification for natural-language customer turns."""
+
+    model_config = ConfigDict(use_enum_values=False)
+
+    intent: CustomerIntent
+    polarity: IntentPolarity = Field(default=IntentPolarity.NEUTRAL)
+    has_negation: bool = False
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    language: str = Field(default=PreferredLanguage.ENGLISH.value)
+    slot_preference: SlotPreferenceEntities | None = None
+    extracted_entities: dict[str, Any] = Field(default_factory=dict)
+    safety: SafetyAssessment = Field(default_factory=SafetyAssessment)
+    reason: str = Field(min_length=1)
+    requires_clarification: bool = False
+    clarification_question: str | None = None
+    requires_urgent_human: bool = False
+    classifier_source: str = Field(default="groq_llm")
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def _norm_lang(cls, value: Any) -> str:
+        return normalize_language(str(value) if value is not None else None)
 
 
 class CallMessage(BaseModel):
@@ -109,6 +244,8 @@ class CallingAgentInput(BaseModel):
     invalid_attempts: int = Field(default=0, ge=0)
     appliance_type: str | None = None
     customer_name: str | None = None
+    conversation_context: list[str] = Field(default_factory=list)
+    precomputed_classification: CustomerIntentClassification | None = None
     langsmith_trace_id: str | None = None
 
 
@@ -131,6 +268,11 @@ class CallingAgentResult(BaseModel):
     requires_rag: bool = False
     requires_reconsideration: bool = False
     requires_human: bool = False
+    requires_clarification: bool = False
+    urgency_level: UrgencyLevel = Field(default=UrgencyLevel.LOW)
+    safety_flags: list[str] = Field(default_factory=list)
+    slot_preference: SlotPreferenceEntities | None = None
+    intent_classification: CustomerIntentClassification | None = None
     reason: str = Field(min_length=1)
 
 

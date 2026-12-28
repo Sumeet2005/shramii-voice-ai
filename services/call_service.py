@@ -21,6 +21,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from agents.calling_agent import CallingAgent, normalize_language
+from agents.intent_classifier import IntentClassifier
 from agents.schemas.calling import (
     CallingAgentInput,
     CallingAgentResult,
@@ -29,6 +30,7 @@ from agents.schemas.calling import (
     CallOutcome,
     CallSession,
     CallStage,
+    CustomerIntentClassification,
 )
 from database.connection import get_db_session, now_ist
 from database.enums import (
@@ -108,6 +110,11 @@ class CallService:
 
     def __init__(self, agent: CallingAgent | None = None) -> None:
         self._agent = agent or CallingAgent()
+
+    @property
+    def agent(self) -> CallingAgent:
+        """Return the configured `CallingAgent` instance."""
+        return self._agent
 
     def start_call(
         self,
@@ -207,6 +214,7 @@ class CallService:
         call_session: CallSession,
         message: str,
         *,
+        precomputed_classification: CustomerIntentClassification | None = None,
         session: Session | None = None,
     ) -> CallOutcome:
         """Process a natural-language customer response during an active call."""
@@ -216,6 +224,7 @@ class CallService:
             pressed_key=None,
             raw_input=cleaned_message,
             no_answer=False,
+            precomputed_classification=precomputed_classification,
             session=session,
         )
 
@@ -282,6 +291,7 @@ class CallService:
         *,
         rag_service: RAGService | None = None,
         log_handoff: bool | None = None,
+        safety_classifier: IntentClassifier | None = None,
     ) -> tuple[RAGAnswerResult, CallOutcome]:
         """Answer a customer question raised during a call using grounded RAG.
 
@@ -296,17 +306,25 @@ class CallService:
             f"{m.speaker}: {m.message_content}" for m in call_session.messages[-6:]
         ]
 
-        rag_result = active_rag.answer_question(
-            RAGQueryInput(
-                customer_id=call_session.customer_id,
-                visit_id=call_session.visit_id,
-                customer_question=customer_question,
-                preferred_language=call_session.language,
-                conversation_context=conversation_context,
-                trace_id=call_session.langsmith_trace_id,
-            ),
-            log_handoff=log_handoff,
+        query_payload = RAGQueryInput(
+            customer_id=call_session.customer_id,
+            visit_id=call_session.visit_id,
+            customer_question=customer_question,
+            preferred_language=call_session.language,
+            conversation_context=conversation_context,
+            trace_id=call_session.langsmith_trace_id,
         )
+        if safety_classifier is not None:
+            rag_result = active_rag.answer_question(
+                query_payload,
+                log_handoff=log_handoff,
+                safety_classifier=safety_classifier,
+            )
+        else:
+            rag_result = active_rag.answer_question(
+                query_payload,
+                log_handoff=log_handoff,
+            )
 
         # Build transcript message including source references when supported.
         transcript_text = rag_result.answer
@@ -414,6 +432,7 @@ class CallService:
         pressed_key: str | None,
         raw_input: str | None,
         no_answer: bool,
+        precomputed_classification: CustomerIntentClassification | None = None,
         session: Session | None,
     ) -> CallOutcome:
         """Validate state, run CallingAgent, persist PostgreSQL then MongoDB."""
@@ -448,6 +467,9 @@ class CallService:
                     f"Visit {visit.id} is '{visit.status.value}' and cannot accept call updates."
                 )
 
+            recent_context = [
+                f"{m.speaker}: {m.message_content}" for m in call_session.messages[-6:]
+            ]
             agent_input = CallingAgentInput(
                 customer_id=customer.id,
                 visit_id=visit.id,
@@ -461,6 +483,8 @@ class CallService:
                 invalid_attempts=call_session.invalid_attempts,
                 appliance_type=visit.appliance_type,
                 customer_name=customer.full_name,
+                conversation_context=recent_context,
+                precomputed_classification=precomputed_classification,
                 langsmith_trace_id=call_session.langsmith_trace_id,
             )
             agent_result = self._agent.handle_input(agent_input)
@@ -579,11 +603,25 @@ class CallService:
 
             if (
                 agent_result.response_type == CallResponseType.RESCHEDULING
-                and call_session.stage == CallStage.AWAITING_RESCHEDULE_TIME
-                and agent_result.raw_input
                 and agent_result.pressed_key is None
+                and (
+                    call_session.stage == CallStage.AWAITING_RESCHEDULE_TIME
+                    or (
+                        agent_result.slot_preference is not None
+                        and agent_result.slot_preference.has_any_constraint()
+                    )
+                )
             ):
-                visit.preferred_time_text = agent_result.raw_input[:150]
+                pref_text = (
+                    agent_result.slot_preference.raw_time_expression
+                    if (
+                        agent_result.slot_preference is not None
+                        and agent_result.slot_preference.raw_time_expression
+                    )
+                    else agent_result.raw_input
+                )
+                if pref_text:
+                    visit.preferred_time_text = pref_text[:150]
 
             db.flush()
             call_response_id = call_response.id

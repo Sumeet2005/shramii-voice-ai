@@ -12,6 +12,7 @@ from langsmith import traceable
 from sqlalchemy.orm import Session
 
 from agents.calling_agent import CallingAgent
+from agents.config import get_app_config
 from agents.schemas.calling import (
     CallingAgentInput,
     CallingAgentResult,
@@ -19,6 +20,7 @@ from agents.schemas.calling import (
     CallOutcome,
     CallSession,
     CallStage,
+    CustomerIntentClassification,
 )
 from agents.schemas.decision import (
     DecisionInput,
@@ -63,20 +65,30 @@ from services.scheduler import SchedulingError, VisitNotFound
 
 logger = logging.getLogger(__name__)
 
-# Lightweight probe agent used strictly by dispatcher to detect call-level interruptions
-# (do-not-call, change of mind after confirmation, pricing questions) during detail collection.
-_INTERRUPT_PROBE_AGENT = CallingAgent()
-
-
 def _parse_iso_date(raw: str | None) -> date | None:
     if not raw:
         return None
     return date.fromisoformat(raw)
 
 
-def _is_call_level_interruption(state: ShramiiWorkflowState, message: str) -> bool:
-    """Detect DNC, post-confirmation change of mind, or pricing questions during detail stage."""
+def _probe_call_level_interruption(
+    probe_agent: CallingAgent,
+    state: ShramiiWorkflowState,
+    message: str,
+) -> tuple[bool, CustomerIntentClassification | None]:
+    """Detect safety hazards, DNC, change of mind, or pricing questions during detail stage.
+
+    Returns `(is_interruption, validated_classification)` so when routing to
+    `calling_agent`, the validated classification is reused without making a
+    duplicate LLM/classifier call for the same customer message.
+    """
     call_session_dict = state.get("call_session") or {}
+    recent_msgs = call_session_dict.get("messages") or []
+    recent_context = [
+        f"{m.get('speaker', 'unknown')}: {m.get('message_content', '')}"
+        for m in recent_msgs[-6:]
+        if isinstance(m, dict)
+    ]
     probe_input = CallingAgentInput(
         customer_id=state["customer_id"],
         visit_id=state.get("visit_id") or 0,
@@ -84,9 +96,13 @@ def _is_call_level_interruption(state: ShramiiWorkflowState, message: str) -> bo
         current_visit_status=call_session_dict.get("visit_status", "confirmed"),
         language=call_session_dict.get("language", "en"),
         raw_input=message,
+        appliance_type=call_session_dict.get("appliance_type"),
+        conversation_context=recent_context,
     )
-    probe_res = _INTERRUPT_PROBE_AGENT.handle_input(probe_input)
-    return bool(
+    probe_res = probe_agent.handle_input(probe_input)
+    if probe_res.next_action == CallNextAction.ESCALATE_URGENT_SAFETY:
+        return True, probe_res.intent_classification
+    is_interrupt = bool(
         probe_res.should_mark_do_not_call
         or probe_res.requires_reconsideration
         or probe_res.requires_rag
@@ -97,6 +113,7 @@ def _is_call_level_interruption(state: ShramiiWorkflowState, message: str) -> bo
             CallResponseType.CANCELLATION,
         }
     )
+    return is_interrupt, (probe_res.intent_classification if is_interrupt else None)
 
 
 class WorkflowNodeFactory:
@@ -148,6 +165,7 @@ class WorkflowNodeFactory:
 
         current_stage = state.get("current_stage", "init")
         route_target = NODE_END
+        precomputed_clf_json: dict[str, Any] | None = None
 
         if event_type == WorkflowEventType.START_CALL:
             # Guard against starting duplicate calls on an already-initialized thread.
@@ -166,8 +184,13 @@ class WorkflowNodeFactory:
         elif event_type == WorkflowEventType.CUSTOMER_MESSAGE:
             message = (state.get("customer_message") or "").strip()
             if current_stage == CallStage.DETAIL_COLLECTION.value and message:
-                if _is_call_level_interruption(state, message):
+                is_interrupt, precomputed_clf = _probe_call_level_interruption(
+                    self.call_service.agent, state, message
+                )
+                if is_interrupt:
                     route_target = NODE_CALLING
+                    if precomputed_clf is not None:
+                        precomputed_clf_json = precomputed_clf.model_dump(mode="json")
                 else:
                     route_target = NODE_DETAIL
             else:
@@ -184,6 +207,7 @@ class WorkflowNodeFactory:
 
         updates: dict[str, Any] = {
             "route_target": route_target,
+            "precomputed_intent_classification": precomputed_clf_json,
             "error_details": None,
             "interaction_status": InteractionStatus.IN_PROGRESS.value,
             "agent_execution_history": ["dispatcher"],
@@ -241,9 +265,16 @@ class WorkflowNodeFactory:
                         session=db,
                     )
                 else:
+                    raw_precomputed = state.get("precomputed_intent_classification")
+                    precomputed_clf = (
+                        CustomerIntentClassification.model_validate(raw_precomputed)
+                        if raw_precomputed is not None
+                        else None
+                    )
                     outcome = self.call_service.submit_customer_message(
                         call_session,
                         str(state.get("customer_message") or ""),
+                        precomputed_classification=precomputed_clf,
                         session=db,
                     )
         except CustomerDoNotCallError as exc:
@@ -281,6 +312,7 @@ class WorkflowNodeFactory:
             ),
             "call_stage": outcome.next_stage.value,
             "call_outcome": outcome.model_dump(mode="json"),
+            "precomputed_intent_classification": None,
             "current_stage": outcome.next_stage.value,
             "next_action": outcome.next_action.value,
             "visit_status": outcome.visit_status.value,
@@ -383,6 +415,22 @@ class WorkflowNodeFactory:
         if not question and state.get("call_result"):
             question = str(state["call_result"].get("raw_input") or "").strip()
 
+        # Reuse the workflow's structured safety classifier on direct CUSTOMER_QUESTION
+        # turns (when calling_agent did not already classify this message), unless
+        # RAGService already has an explicit safety_classifier override.
+        direct_rag_turn = (
+            state.get("event_type") == WorkflowEventType.CUSTOMER_QUESTION.value
+            or state.get("call_result") is None
+        )
+        shared_safety_classifier = (
+            self.call_service.agent.resolve_classifier()
+            if (
+                direct_rag_turn
+                and getattr(self.rag_service, "_safety_classifier", None) is None
+            )
+            else None
+        )
+
         # Inside the LangGraph workflow, unsupported RAG answers always route through
         # `decision_agent_node` -> `human_handoff_node`, which persists the single
         # authoritative, deduplicated, thread-linked escalation record. Pass
@@ -395,19 +443,28 @@ class WorkflowNodeFactory:
                 question,
                 rag_service=self.rag_service,
                 log_handoff=False,
+                safety_classifier=shared_safety_classifier,
             )
             updated_session_json = updated_call_out.session.model_dump(mode="json")
         else:
-            rag_result = self.rag_service.answer_question(
-                RAGQueryInput(
-                    customer_id=state["customer_id"],
-                    visit_id=state.get("visit_id"),
-                    customer_question=question,
-                    preferred_language="en",
-                    trace_id=state.get("trace_id"),
-                ),
-                log_handoff=False,
+            rag_payload = RAGQueryInput(
+                customer_id=state["customer_id"],
+                visit_id=state.get("visit_id"),
+                customer_question=question,
+                preferred_language="en",
+                trace_id=state.get("trace_id"),
             )
+            if shared_safety_classifier is not None:
+                rag_result = self.rag_service.answer_question(
+                    rag_payload,
+                    log_handoff=False,
+                    safety_classifier=shared_safety_classifier,
+                )
+            else:
+                rag_result = self.rag_service.answer_question(
+                    rag_payload,
+                    log_handoff=False,
+                )
             updated_session_json = None
 
         sources_json = [ref.model_dump(mode="json") for ref in rag_result.source_references]
@@ -499,6 +556,9 @@ class WorkflowNodeFactory:
             current_slot_id=state.get("assigned_slot_id"),
             released_slot_id=call_outcome_dict.get("released_slot_id"),
             accepted_target_slot_id=state.get("accepted_target_slot_id"),
+            requested_slot_preference=(
+                calling_res.slot_preference if calling_res is not None else None
+            ),
             invalid_attempts=int(call_session_dict.get("invalid_attempts", 0)),
             clarification_attempts=int(detail_state_dict.get("clarification_attempts", 0)),
             conversation_context=context_lines,
@@ -526,10 +586,11 @@ class WorkflowNodeFactory:
         if decision_result.next_action == DecisionNextAction.COMPLETE_RESCHEDULE:
             final_response = decision_result.decision_reason
         elif decision_result.next_action == DecisionNextAction.PRESENT_ALTERNATIVE_SLOTS:
+            max_slots = get_app_config().max_alternative_slots_to_present
             slot_labels = ", ".join(
                 f"Slot #{s.slot_id} ({s.slot_date} {s.start_time.strftime('%H:%M')}-"
                 f"{s.end_time.strftime('%H:%M')} IST with {s.technician_name})"
-                for s in decision_result.alternative_slots[:3]
+                for s in decision_result.alternative_slots[:max_slots]
             )
             final_response = (
                 f"{decision_result.decision_reason} Available options: {slot_labels}."

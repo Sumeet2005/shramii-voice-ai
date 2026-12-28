@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langsmith import traceable
@@ -16,12 +16,16 @@ from agents.llm_config import (
     GroqSettings,
     build_structured_groq_runnable,
 )
+
+if TYPE_CHECKING:
+    from agents.intent_classifier import IntentClassifier
 from database.enums import PreferredLanguage, UrgencyLevel, normalize_language
 from database.mongodb import (
     AgentDecisionLogDocument,
     get_agent_decision_logs_collection,
     unresolved_human_escalation_filter,
 )
+from rag.embeddings import EmbeddingInitializationError
 from rag.knowledge_base import ChromaPersistenceError
 from rag.retriever import KnowledgeRetriever
 from rag.schemas import (
@@ -277,10 +281,12 @@ class RAGService:
         *,
         retriever: KnowledgeRetriever | None = None,
         generator: RAGAnswerGenerator | None = None,
+        safety_classifier: IntentClassifier | None = None,
         log_handoffs_to_mongo: bool = True,
     ) -> None:
         self._retriever = retriever
         self._generator = generator
+        self._safety_classifier = safety_classifier
         self._log_handoffs_to_mongo = log_handoffs_to_mongo
 
     def _get_retriever(self) -> KnowledgeRetriever:
@@ -299,19 +305,29 @@ class RAGService:
         query_input: RAGQueryInput,
         *,
         log_handoff: bool | None = None,
+        safety_classifier: IntentClassifier | None = None,
     ) -> RAGAnswerResult:
         """Answer a customer question using grounded RAG or escalate to a human specialist."""
         lang = normalize_language(query_input.preferred_language)
         trace_id = _current_trace_id(query_input.trace_id)
         question = query_input.customer_question
 
-        # 1. Urgent safety hazard guard (NEVER offer electrical/DIY technical guidance)
-        from agents.detail_agent import detect_safety_signals
+        # 1. Safety-first assessment BEFORE retrieval or generation (NEVER offer DIY advice)
+        from agents.intent_classifier import assess_safety_with_classifier
 
-        safety_flags, safety_urgency = detect_safety_signals(question)
-        if safety_flags:
+        active_safety_classifier = (
+            safety_classifier if safety_classifier is not None else self._safety_classifier
+        )
+        safety_assessment = assess_safety_with_classifier(
+            question,
+            classifier=active_safety_classifier,
+            preferred_language=lang,
+            conversation_context=query_input.conversation_context,
+        )
+        if safety_assessment.is_safety_hazard:
+            flags_label = ", ".join(safety_assessment.hazard_types or ["urgent_safety"])
             reason = (
-                f"Safety hazard detected ({', '.join(safety_flags)}); "
+                f"Safety hazard detected ({flags_label}); "
                 "escalated immediately for urgent human review."
             )
             result = RAGAnswerResult(
@@ -323,8 +339,8 @@ class RAGService:
                 response_language=lang,
                 requires_human=True,
                 handoff_reason=reason,
-                urgency_level=safety_urgency,
-                confidence=1.0,
+                urgency_level=safety_assessment.urgency_level,
+                confidence=max(safety_assessment.confidence, 0.9),
                 trace_id=trace_id,
             )
             result.decision_log_id = self._maybe_log_handoff(
@@ -336,7 +352,7 @@ class RAGService:
         retriever = self._get_retriever()
         try:
             retrieval = retriever.retrieve(question, trace_id=trace_id)
-        except ChromaPersistenceError as exc:
+        except (ChromaPersistenceError, EmbeddingInitializationError) as exc:
             reason = f"Knowledge-base retrieval unavailable ({type(exc).__name__}); human handoff."
             result = RAGAnswerResult(
                 answer=_unsupported_message(question, lang),

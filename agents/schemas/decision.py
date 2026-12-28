@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from agents.schemas.calling import CallingAgentResult
+from agents.schemas.calling import CallingAgentResult, SlotPreferenceEntities
 from agents.schemas.detail import DetailAgentResult
 from database.connection import now_ist
 from database.enums import UrgencyLevel, VisitStatus
@@ -171,6 +171,8 @@ class DecisionInput(BaseModel):
     current_slot_id: int | None = None
     released_slot_id: int | None = None
     accepted_target_slot_id: int | None = None
+    requested_slot_preference: SlotPreferenceEntities | None = None
+    requested_slot_unavailable: bool = False
     available_alternative_slots: list[AvailableSlotInfo] = Field(default_factory=list)
     invalid_attempts: int = Field(default=0, ge=0)
     clarification_attempts: int = Field(default=0, ge=0)

@@ -20,6 +20,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
+from agents.config import ShramiiAppConfig, get_app_config
+from agents.intent_classifier import extract_slot_preference_from_text
+from agents.schemas.calling import SlotPreferenceEntities
 from agents.schemas.decision import (
     AvailableSlotInfo,
     HumanEscalationEntry,
@@ -136,6 +139,17 @@ class DailyScheduleReport(BaseModel):
     summary_notes: list[str] = Field(default_factory=list)
 
 
+class SlotPreferenceMatchResult(BaseModel):
+    """Result of resolving a natural-language slot preference against PostgreSQL."""
+
+    requested_date: date
+    has_preference_filter: bool = False
+    requested_slot_available: bool = False
+    matched_slots: list[AvailableSlotInfo] = Field(default_factory=list)
+    alternative_slots: list[AvailableSlotInfo] = Field(default_factory=list)
+    preference_summary: str = ""
+
+
 # ---------------------------------------------------------------------------
 # Deterministic Matching Rules & Helpers
 # ---------------------------------------------------------------------------
@@ -250,6 +264,94 @@ def is_appliance_compatible(appliance_type: str, specialization: str) -> bool:
     return bool(appliance_tokens & spec_tokens)
 
 
+def _parse_hhmm(raw: str | None) -> time | None:
+    """Parse a 24-hour 'HH:MM' string into a `datetime.time` safely."""
+    if not raw or not raw.strip():
+        return None
+    match = re.match(r"^(\d{1,2}):(\d{2})$", raw.strip())
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return time(hour, minute)
+    return None
+
+
+def resolve_requested_date(
+    slot_preference: SlotPreferenceEntities | None,
+    *,
+    fallback_date: date | None = None,
+    reference_date: date | None = None,
+) -> date:
+    """Resolve a customer's relative/explicit date preference in Asia/Kolkata timezone."""
+    today_ist = reference_date if reference_date is not None else now_ist().date()
+    default_date = fallback_date if fallback_date is not None else (today_ist + timedelta(days=1))
+
+    if slot_preference is None:
+        return default_date
+
+    if slot_preference.explicit_date_iso:
+        try:
+            return date.fromisoformat(slot_preference.explicit_date_iso.strip())
+        except ValueError:
+            pass
+
+    rel = (slot_preference.relative_date or "").strip().lower()
+    if rel == "today":
+        return today_ist
+    if rel == "tomorrow":
+        return today_ist + timedelta(days=1)
+    if rel == "day_after_tomorrow":
+        return today_ist + timedelta(days=2)
+    return default_date
+
+
+def slot_matches_preference(
+    slot_start: time,
+    slot_end: time,
+    slot_preference: SlotPreferenceEntities | None,
+    *,
+    config: ShramiiAppConfig | None = None,
+) -> bool:
+    """Evaluate whether a concrete `[slot_start, slot_end)` window satisfies `slot_preference`."""
+    if slot_preference is None:
+        return True
+
+    cfg = config or get_app_config()
+    morning_end = time(cfg.morning_end_hour, 0)
+    afternoon_end = time(cfg.afternoon_end_hour, 0)
+    evening_start = time(cfg.evening_start_hour, 0)
+
+    exact_t = _parse_hhmm(slot_preference.exact_time_24h)
+    if exact_t is not None:
+        # Exact clock-time requests must match the appointment start time so a
+        # different start time (e.g. 10:30) is never misrepresented as 11:00.
+        if slot_start != exact_t:
+            return False
+
+    after_t = _parse_hhmm(slot_preference.after_time_24h)
+    if after_t is not None:
+        if slot_start < after_t:
+            return False
+
+    before_t = _parse_hhmm(slot_preference.before_time_24h)
+    if before_t is not None:
+        if slot_end > before_t:
+            return False
+
+    bucket = (slot_preference.time_of_day or "").strip().lower()
+    has_clock_constraint = any(t is not None for t in (exact_t, after_t, before_t))
+    if not has_clock_constraint:
+        if bucket == "morning" and not (slot_start < morning_end):
+            return False
+        if bucket == "afternoon" and not (morning_end <= slot_start < afternoon_end):
+            return False
+        if bucket == "evening" and not (slot_start >= evening_start):
+            return False
+
+    return True
+
+
 def _preferred_time_matches_slot(preferred_time_text: str | None, slot: TechnicianSlot) -> bool:
     """Deterministically evaluate whether a slot matches a customer's preferred time text."""
     if not preferred_time_text or not preferred_time_text.strip():
@@ -259,43 +361,16 @@ def _preferred_time_matches_slot(preferred_time_text: str | None, slot: Technici
     if any(token in text_lower for token in ("flexible", "any time", "anytime", "any slot")):
         return True
 
-    # Check explicit time-of-day keywords against Asia/Kolkata slot hours.
-    matched_bucket = False
-    if "morning" in text_lower:
-        matched_bucket = True
-        if slot.start_time < time(12, 0):
-            return True
-    if "afternoon" in text_lower:
-        matched_bucket = True
-        if time(12, 0) <= slot.start_time < time(17, 0):
-            return True
-    if "evening" in text_lower:
-        matched_bucket = True
-        if slot.start_time >= time(17, 0):
-            return True
+    parsed = extract_slot_preference_from_text(preferred_time_text)
+    if parsed is not None and (
+        parsed.exact_time_24h
+        or parsed.after_time_24h
+        or parsed.before_time_24h
+        or parsed.time_of_day
+    ):
+        return slot_matches_preference(slot.start_time, slot.end_time, parsed)
 
-    # Check explicit "before X PM/AM" or "after X PM/AM" constraints.
-    before_match = re.search(r"before\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)", text_lower)
-    if before_match:
-        hour = _to_24h(int(before_match.group(1)), before_match.group(3))
-        minute = int(before_match.group(2) or 0)
-        return slot.end_time <= time(hour, minute)
-
-    after_match = re.search(r"after\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)", text_lower)
-    if after_match:
-        hour = _to_24h(int(after_match.group(1)), after_match.group(3))
-        minute = int(after_match.group(2) or 0)
-        return slot.start_time >= time(hour, minute)
-
-    return not matched_bucket
-
-
-def _to_24h(hour: int, meridiem: str) -> int:
-    """Convert 12-hour clock hour + am/pm to 24-hour integer."""
-    meridiem_lower = meridiem.lower()
-    if meridiem_lower == "am":
-        return 0 if hour == 12 else hour
-    return 12 if hour == 12 else hour + 12
+    return True
 
 
 def _format_window(start_t: time, end_t: time) -> str:
@@ -432,6 +507,82 @@ def find_available_slots(
                 )
             )
         return results
+
+
+def match_available_slots_for_preference(
+    service_date: date,
+    appliance_type: str | None,
+    slot_preference: SlotPreferenceEntities | None,
+    *,
+    exclude_slot_id: int | None = None,
+    reference_date: date | None = None,
+    session: Session | None = None,
+) -> SlotPreferenceMatchResult:
+    """Resolve a customer's slot preference against live PostgreSQL availability.
+
+    Strictly searches the resolved requested date — never falls back silently to
+    the original visit date when an explicitly requested date (such as 'tomorrow'
+    or an ISO date) has zero compatible available slots.
+    """
+    target_date = resolve_requested_date(
+        slot_preference,
+        fallback_date=service_date,
+        reference_date=reference_date,
+    )
+
+    all_open = [
+        slot
+        for slot in find_available_slots(
+            target_date,
+            appliance_type=appliance_type,
+            session=session,
+        )
+        if exclude_slot_id is None or slot.slot_id != exclude_slot_id
+    ]
+
+    has_time_filter = bool(
+        slot_preference is not None
+        and (
+            slot_preference.exact_time_24h
+            or slot_preference.after_time_24h
+            or slot_preference.before_time_24h
+            or slot_preference.time_of_day
+        )
+    )
+
+    if not has_time_filter:
+        return SlotPreferenceMatchResult(
+            requested_date=target_date,
+            has_preference_filter=False,
+            requested_slot_available=bool(all_open),
+            matched_slots=all_open,
+            alternative_slots=[],
+            preference_summary=(
+                slot_preference.raw_time_expression
+                if slot_preference and slot_preference.raw_time_expression
+                else str(target_date)
+            ),
+        )
+
+    matched = [
+        slot
+        for slot in all_open
+        if slot_matches_preference(slot.start_time, slot.end_time, slot_preference)
+    ]
+    alternatives = [slot for slot in all_open if slot not in matched]
+
+    return SlotPreferenceMatchResult(
+        requested_date=target_date,
+        has_preference_filter=True,
+        requested_slot_available=bool(matched),
+        matched_slots=matched,
+        alternative_slots=alternatives,
+        preference_summary=(
+            slot_preference.raw_time_expression
+            if slot_preference and slot_preference.raw_time_expression
+            else str(target_date)
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------

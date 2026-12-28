@@ -21,6 +21,8 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
 from agents.calling_agent import normalize_language
+from agents.config import get_app_config
+from agents.intent_classifier import assess_safety_fallback
 from agents.llm_config import (
     GroqConfigurationError,
     GroqSettings,
@@ -239,56 +241,6 @@ class GroqDetailExtractor:
 # Deterministic Safety, Time-Clarity, & Localization Rules
 # ---------------------------------------------------------------------------
 
-_SAFETY_PATTERNS: dict[str, tuple[UrgencyLevel, tuple[re.Pattern[str], ...]]] = {
-    "burning_smell": (
-        UrgencyLevel.CRITICAL,
-        (
-            re.compile(r"\bburn(?:ing|t)\s+(?:smell|odor|odour)\b", re.IGNORECASE),
-            re.compile(r"\bsmell(?:s|ing)?\s+(?:of\s+|like\s+)?burn(?:ing|t)\b", re.IGNORECASE),
-            re.compile(r"\bjalne\s+ki\s+(?:boo|badboo|gandh|smell)\b", re.IGNORECASE),
-            re.compile(r"जलने\s+की\s+(?:बदबू|गंध|बू)"),
-        ),
-    ),
-    "smoke": (
-        UrgencyLevel.CRITICAL,
-        (
-            re.compile(r"\bsmok(?:e|ing)\b", re.IGNORECASE),
-            re.compile(r"\bfumes\b", re.IGNORECASE),
-            re.compile(r"\bdhua[an]?\b", re.IGNORECASE),
-            re.compile(r"धुआ[ँं]"),
-        ),
-    ),
-    "sparks": (
-        UrgencyLevel.CRITICAL,
-        (
-            re.compile(r"\bspark(?:s|ing)?\b", re.IGNORECASE),
-            re.compile(r"\bshort\s+circuit\b", re.IGNORECASE),
-            re.compile(r"\bchingari\b", re.IGNORECASE),
-            re.compile(r"चिंगारी|शॉर्ट\s*सर्किट"),
-        ),
-    ),
-    "electric_shock": (
-        UrgencyLevel.CRITICAL,
-        (
-            re.compile(r"\belectric(?:al)?\s+shock\b", re.IGNORECASE),
-            re.compile(r"\bgiving\s+(?:a\s+)?shock\b", re.IGNORECASE),
-            re.compile(r"\bcurrent\s+(?:lag|aa\s+raha|shock)\b", re.IGNORECASE),
-            re.compile(r"\bbijli\s+ka\s+jhatka\b", re.IGNORECASE),
-            re.compile(r"करंट|बिजली\s+का\s+झटका"),
-        ),
-    ),
-    "abnormal_overheating": (
-        UrgencyLevel.HIGH,
-        (
-            re.compile(r"\boverheat(?:ing|ed)?\b", re.IGNORECASE),
-            re.compile(r"\bextremely\s+hot\b", re.IGNORECASE),
-            re.compile(r"\btoo\s+hot\s+to\s+touch\b", re.IGNORECASE),
-            re.compile(r"\bbahut\s+(?:zyada\s+)?garam\b", re.IGNORECASE),
-            re.compile(r"बहुत\s+(?:ज्यादा\s+)?गर्म|ओवरहीट"),
-        ),
-    ),
-}
-
 _AMBIGUOUS_TIME_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bmaybe\b", re.IGNORECASE),
     re.compile(r"\bsometime\b", re.IGNORECASE),
@@ -324,17 +276,9 @@ _EXPLICIT_CLOCK_TIME_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 def detect_safety_signals(text: str) -> tuple[list[str], UrgencyLevel]:
-    """Deterministically detect urgent appliance safety flags from customer text."""
-    flags: list[str] = []
-    highest = UrgencyLevel.LOW
-
-    for flag_name, (severity, patterns) in _SAFETY_PATTERNS.items():
-        if any(pattern.search(text) for pattern in patterns):
-            flags.append(flag_name)
-            if URGENCY_ORDER[severity] > URGENCY_ORDER[highest]:
-                highest = severity
-
-    return flags, highest
+    """Deterministically detect urgent appliance safety flags via centralized safety policy."""
+    assessment = assess_safety_fallback(text, config=get_app_config())
+    return list(assessment.hazard_types), assessment.urgency_level
 
 
 def is_preferred_time_clear(preferred_time_text: str | None) -> bool:
@@ -472,7 +416,33 @@ class DetailAgent:
     def process_message(self, agent_input: DetailAgentInput) -> DetailAgentResult:
         """Extract details from a customer turn, merge with prior state, and build reply."""
         extractor = self._get_extractor()
-        raw_extraction = extractor.extract(agent_input)
+        try:
+            raw_extraction = extractor.extract(agent_input)
+            extractor_label = extractor.extractor_name
+        except GroqConfigurationError:
+            raise
+        except Exception as exc:
+            # Safe fallback on runtime model failure: still escalate safety hazards
+            # without DIY instructions, or request clarification without guessing.
+            safety = assess_safety_fallback(agent_input.customer_message, config=get_app_config())
+            lang = normalize_language(agent_input.preferred_language)
+            if safety.is_safety_hazard:
+                logger.warning(
+                    "Detail extractor failed (%s) on safety message; escalating safely.",
+                    type(exc).__name__,
+                )
+                raw_extraction = DetailExtraction(
+                    appliance_problem=agent_input.customer_message,
+                    language=lang,
+                    confidence=0.0,
+                    urgency_level=safety.urgency_level,
+                    safety_flags=list(safety.hazard_types),
+                )
+                extractor_label = f"safety_fallback:{type(exc).__name__}"
+            else:
+                raise DetailExtractionError(
+                    f"Detail extraction failed ({type(exc).__name__})."
+                ) from exc
 
         merged = self._merge_and_validate(
             existing=agent_input.existing_extraction,
@@ -524,7 +494,7 @@ class DetailAgent:
             urgency_level=merged.urgency_level,
             next_action=next_action,
             metadata={
-                "extractor": extractor.extractor_name,
+                "extractor": extractor_label,
                 "input_source": agent_input.input_source.value,
                 "detected_language": lang,
                 "safety_flags": list(merged.safety_flags),

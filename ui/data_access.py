@@ -7,7 +7,9 @@ duplicating backend business logic or storing live DB clients in session_state.
 
 from __future__ import annotations
 
+import logging
 import os
+import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -53,6 +55,8 @@ from rag.qa_service import RAGService
 from rag.retriever import KnowledgeRetriever
 from services.decision_service import DecisionService
 
+logger = logging.getLogger(__name__)
+
 # ---------------------------------------------------------------------------
 # Privacy & Date Utilities
 # ---------------------------------------------------------------------------
@@ -81,19 +85,6 @@ def default_tomorrow_ist() -> date:
 
 
 @st.cache_resource(show_spinner=False)
-def get_workflow_runner() -> WorkflowRunner:
-    """Return a cached `WorkflowRunner` backed by the persistent PostgresSaver."""
-    checkpointer = get_postgres_checkpointer(setup=True)
-    return WorkflowRunner(checkpointer=checkpointer)
-
-
-@st.cache_resource(show_spinner=False)
-def get_decision_service() -> DecisionService:
-    """Return a cached `DecisionService` instance."""
-    return DecisionService()
-
-
-@st.cache_resource(show_spinner=False)
 def get_knowledge_retriever() -> KnowledgeRetriever:
     """Return a cached `KnowledgeRetriever` using persistent ChromaDB."""
     return KnowledgeRetriever()
@@ -103,6 +94,56 @@ def get_knowledge_retriever() -> KnowledgeRetriever:
 def get_rag_service() -> RAGService:
     """Return a cached `RAGService` sharing the cached `KnowledgeRetriever`."""
     return RAGService(retriever=get_knowledge_retriever())
+
+
+@st.cache_resource(show_spinner=False)
+def get_workflow_runner() -> WorkflowRunner:
+    """Return a cached `WorkflowRunner` sharing the cached `RAGService` and PostgresSaver."""
+    checkpointer = get_postgres_checkpointer(setup=True)
+    return WorkflowRunner(
+        rag_service=get_rag_service(),
+        checkpointer=checkpointer,
+    )
+
+
+@st.cache_resource(show_spinner=False)
+def get_decision_service() -> DecisionService:
+    """Return a cached `DecisionService` instance."""
+    return DecisionService()
+
+
+@st.cache_resource(show_spinner=False)
+def start_background_rag_warmup() -> dict[str, Any]:
+    """Kick off a one-time non-blocking RAG warm-up thread per Streamlit server process.
+
+    - Cached via `@st.cache_resource`, so it runs at most once and never blocks
+      page rendering or reruns.
+    - Skipped automatically during `pytest` runs so tests stay lightweight.
+    - Any initialization error is captured cleanly without crashing Streamlit;
+      foreground calls to `KnowledgeRetriever.ensure_initialized()` will still
+      surface actionable errors.
+    """
+    status: dict[str, Any] = {"started": False, "ready": False, "error": None}
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return status
+
+    retriever = get_knowledge_retriever()
+    if retriever.is_initialized:
+        status["ready"] = True
+        return status
+
+    def _warm() -> None:
+        try:
+            retriever.ensure_initialized()
+            status["ready"] = True
+        except Exception as exc:
+            status["error"] = f"{type(exc).__name__}: {exc}"
+            logger.warning("Background RAG warm-up failed (%s).", type(exc).__name__)
+
+    worker = threading.Thread(target=_warm, name="shramii-rag-warmup", daemon=True)
+    worker.start()
+    status["started"] = True
+    return status
 
 
 # ---------------------------------------------------------------------------
