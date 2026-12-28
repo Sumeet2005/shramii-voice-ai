@@ -16,7 +16,7 @@ Home-appliance repair operations frequently lose technician capacity to unconfir
 - **Enforces double-booking and overlap prevention at the PostgreSQL engine level** (`UNIQUE`, GiST exclusion constraints, and `SELECT ... FOR UPDATE` row locking) while promoting compatible waiting-list customers when slots open.
 - **Pauses safely for Human-in-the-Loop (HITL) review** via LangGraph `interrupt()` / `Command(resume=...)` on urgent safety hazards, unsupported RAG questions, and scheduling conflicts.
 
-> **Important Scope Note (Simulation vs. Live Telephony):** The current application is a **text-based IVR keypad and pasted speech-transcript simulator** inside Streamlit. It does **not** place real PSTN phone calls, capture live microphone audio, run live ASR, or generate TTS audio. Production telephony adapters (e.g., Twilio or Exotel) are documented as a proposed extension in [docs/voice_simulation_and_production_telephony.md](docs/voice_simulation_and_production_telephony.md) and [docs/integration_design.md](docs/integration_design.md).
+> **Important Scope Note (Simulation & Proposed External Integrations):** The current application is a **text-based IVR keypad and pasted speech-transcript simulator** inside Streamlit. It does **not** place real PSTN phone calls, capture live microphone audio, run live ASR, or generate TTS audio. Production telephony adapters (e.g., Twilio or Exotel) and **external booking-platform / CRM integrations** are documented as **proposed future extensions (not implemented)** in [docs/voice_simulation_and_production_telephony.md](docs/voice_simulation_and_production_telephony.md) and [docs/integration_design.md](docs/integration_design.md).
 
 ---
 
@@ -24,7 +24,7 @@ Home-appliance repair operations frequently lose technician capacity to unconfir
 
 | Agent / Component | Primary Modules | Responsibilities |
 | :--- | :--- | :--- |
-| **1. Calling Agent** | `agents/calling_agent.py`, `agents/schemas/calling.py`, `services/call_service.py` | Deterministic IVR keypad handling (`1` Confirm, `2` Cancel, `3` Reschedule, `7`/invalid keys, `No Answer`), Do-Not-Call (`do_not_call = True`) enforcement, post-confirmation change-of-mind routing, English/Hindi/Hinglish prompts, PostgreSQL `call_responses` logging, and MongoDB `call_transcripts`. |
+| **1. Calling Agent** | `agents/calling_agent.py`, `agents/intent_classifier.py`, `agents/schemas/calling.py`, `services/call_service.py` | Deterministic IVR keypad handling (`1` Confirm, `2` Cancel, `3` Reschedule, `7`/invalid keys, `No Answer`), dynamic multilingual intent/safety/DNC/slot classification (`GroqIntentClassifier` with dynamic `Asia/Kolkata` date & weekday injection + conservative `SafeFallbackIntentClassifier` with explicit opt-out and negated-cancellation protection), Do-Not-Call (`do_not_call = True`) enforcement, post-confirmation change-of-mind routing, English/Hindi/Hinglish prompts, PostgreSQL `call_responses` logging, and MongoDB `call_transcripts`. |
 | **2. Detail Agent** | `agents/detail_agent.py`, `agents/schemas/detail.py`, `services/detail_service.py` | Multi-turn structured extraction of `appliance_problem`, `service_address`/`address_landmark`, and `preferred_time_text` in English, Hindi, and Hinglish using LangChain + Groq structured output (`method="json_schema", strict=True` where supported). Detects ambiguous time windows (`"after lunch, maybe"`) and critical safety hazards (`burning_smell`, `smoke`, `sparks`, `electric_shock`). |
 | **3. Decision Agent** | `agents/decision_agent.py`, `agents/schemas/decision.py`, `services/decision_service.py` | Stateless deterministic business-rule engine coordinating with `services/scheduler.py` for PostgreSQL-locked confirmation, cancellation slot release, priority waiting-list promotion (`pending_confirmation`), atomic rescheduling, status-aware `No Answer` preservation, Do-Not-Call suppression, idempotent MongoDB `agent_decision_logs`, and daily technician schedule generation. |
 | **Grounded RAG Subsystem** | `rag/ingestion.py`, `rag/knowledge_base.py`, `rag/embeddings.py`, `rag/retriever.py`, `rag/qa_service.py` | Persistent ChromaDB vector store (`shramii_knowledge_base`) with local multilingual embeddings, calibrated cosine relevance gating (`0.42`), post-generation currency verification, and automatic human handoff on unsupported queries. |
@@ -225,7 +225,7 @@ Open `http://localhost:8501` in your browser.
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-Latest verified result: **`130 passed, 0 failed, 0 skipped`** (runs completely offline without requiring live Groq or LangSmith API calls).
+Latest verified result: **`196 passed, 0 failed, 0 skipped`** across all 17 test modules (runs completely offline without requiring live Groq or LangSmith API credentials; PostgreSQL tests use rolled-back savepoints and MongoDB test records are cleaned up on teardown).
 
 ### Run Static Linter (`ruff`)
 
@@ -265,6 +265,7 @@ All seeded records are 100% synthetic (non-real Bengaluru addresses and `+919000
 ## 11. Current Limitations
 
 - **Text & Transcript Simulation Only:** No real PSTN calling, SIP trunk, Twilio/Exotel webhook receiver, microphone audio capture, live ASR, or TTS playback is implemented yet (see [docs/voice_simulation_and_production_telephony.md](docs/voice_simulation_and_production_telephony.md)).
+- **External Booking-Platform Integration Proposed Only:** Synchronization with external booking platforms or CRM APIs is documented as a proposed production extension in [docs/integration_design.md](docs/integration_design.md) and is **not implemented** in the current repository.
 - **Demonstration Pricing Only:** `rag/documents/price_list.md` contains fictional INR demo estimates, not official commercial quotations.
 - **Single-Tenant Local Deployment:** Designed for local Docker Compose + Streamlit execution without authentication/RBAC or multi-tenant isolation.
 - **Tracing-Only LangSmith Keys:** When using `lsv2_tr_*` keys, traces upload via `POST /runs/multipart` (`HTTP 202`), while read-back APIs (`GET /runs`) intentionally return `403` and traces are inspected directly in the LangSmith web UI.

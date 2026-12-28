@@ -1,7 +1,7 @@
 # Shramii Voice AI — System & Integration Design
 
 **Document Scope:** Technical architecture and integration specification for `shramii-voice-ai`.\
-**Accuracy Policy:** Sections 1–16 document **currently implemented** modules, schemas, database tables, and runtime behaviors verified directly against the repository. Section 17 documents **proposed future production extensions** (external telephony webhooks, ASR/TTS, REST API gateway, asynchronous notifications) which are **not** currently implemented.
+**Accuracy Policy:** Sections 1–16 document **currently implemented** modules, schemas, database tables, and runtime behaviors verified directly against the repository. Section 17 documents **proposed future production extensions** (external booking-platform/CRM synchronization, external telephony webhooks, ASR/TTS, REST API gateway, asynchronous notifications) which are **not** currently implemented.
 
 ---
 
@@ -88,10 +88,11 @@ flowchart LR
 
 ## 3. Agent Responsibilities (Implemented)
 
-1. **Calling Agent (`agents/calling_agent.py`, `services/call_service.py`):**
+1. **Calling Agent (`agents/calling_agent.py`, `agents/intent_classifier.py`, `services/call_service.py`):**
    - Localized outbound confirmation greeting (`en`, `hi`, `hinglish`).
    - Deterministic IVR keypad parsing (`1` Confirm, `2` Cancel, `3` Reschedule, `7`/other invalid keys) without LLM calls.
-   - Natural-language detection for Do-Not-Call, post-confirmation change-of-mind, cancellation/rescheduling, and FAQ/pricing questions (`requires_rag=True`).
+   - Dynamic multilingual natural-language intent, safety, DNC, and slot-preference classification via `GroqIntentClassifier` (with dynamic `Asia/Kolkata` current date and weekday injection into the classification prompt) plus conservative `SafeFallbackIntentClassifier` for offline/error resilience.
+   - Defensive guards preventing false Do-Not-Call triggers on ordinary negated call statements, preventing accidental cancellation/slot release on negated cancellations (`"Please don't cancel my visit."`, `"Cancel mat karo."`, `"मुझे मेरी बुकिंग रद्द नहीं करनी है।"`), and refusing to map unrecognized dates silently back onto the original appointment date.
    - Persists PostgreSQL `call_responses` and appends MongoDB `call_transcripts`.
 2. **Detail Agent (`agents/detail_agent.py`, `services/detail_service.py`):**
    - Collects three required repair fields after confirmation/reschedule: `appliance_problem`, `service_address`/`address_landmark`, and `preferred_time_text`.
@@ -221,7 +222,8 @@ Defined in `database/mongodb.py` (3 collections, 10 custom indexes):
 
 ## 14. Do Not Call Enforcement (Implemented)
 
-- Detecting DNC phrases (`"Do not call me again"`, `"stop calling"`, `"call mat karo"`, `"कॉल मत"`, etc.) sets `customers.do_not_call = True` in PostgreSQL.
+- Explicit opt-out requests (`"Please don't call me again."`, `"Stop contacting me."`, `"Aage se call mat karna"`, `"मुझे दोबारा कॉल न करें।"`, `"Remove my number"`) set `customers.do_not_call = True` in PostgreSQL.
+- Ordinary statements combining negation with the word `"call"` (e.g., `"I did not get your call."`, `"I can't hear you on this call."`, `"I didn't receive your call."`) are **not** treated as opt-outs and request clarification instead of mutating `customers.do_not_call`. Uncertain/hedged opt-outs (e.g., `"Maybe don't call me during work hours?"`) also request explicit clarification before persisting DNC.
 - `DecisionAgent` emits `DecisionType.RESPECT_DO_NOT_CALL`, `requires_human = False`, `human_review_status = "not_required"`, `next_action = "stop_automated_outreach"` — completing cleanly without pausing LangGraph or cluttering the Human Review queue.
 - Any subsequent call attempt raises `CustomerDoNotCallError` in `CallService.start_call()`, setting `InteractionStatus.BLOCKED`.
 
@@ -229,8 +231,9 @@ Defined in `database/mongodb.py` (3 collections, 10 custom indexes):
 
 ## 15. Safety Hazards & Urgent Escalation (Implemented)
 
-- Deterministic regex/keyword detectors (`agents/detail_agent.py::detect_safety_signals`) inspect customer messages for `burning_smell`, `smoke`, `sparks`, `electric_shock` (`UrgencyLevel.CRITICAL`) and `abnormal_overheating` (`UrgencyLevel.HIGH`).
-- Short-circuits both Detail Agent and RAG answer generation (never offering DIY electrical troubleshooting).
+- Centralized safety hazard detection (`agents/intent_classifier.py::assess_safety_fallback`, shared by `CallingAgent`, `DetailAgent`, and `RAGService`) inspects customer messages in English, Hindi, and Hinglish for `burning_smell` (including `"Something is burning."`, `"The wire is melting."`, `"The plug is melting."`), `smoke`, `sparks`, `electric_shock` (`UrgencyLevel.CRITICAL`), and `abnormal_overheating` (`UrgencyLevel.HIGH`).
+- Local clause-scoped denial checks avoid unnecessary escalation when a customer clearly denies hazards (e.g., `"There is no smoke and no burning smell."`), while mixed or ambiguous hazard descriptions continue to escalate conservatively.
+- Short-circuits Calling, Detail, and RAG answer generation (never offering DIY electrical troubleshooting).
 - Marks PostgreSQL `visits.status = VisitStatus.ESCALATED` (preserving `slot_id`), logs a `CRITICAL` `URGENT_SAFETY` escalation in MongoDB, and pauses LangGraph at `human_handoff`.
 
 ---
@@ -246,13 +249,14 @@ Defined in `database/mongodb.py` (3 collections, 10 custom indexes):
 
 ## 17. Proposed Production Integration Architecture (**FUTURE EXTENSION — NOT CURRENTLY IMPLEMENTED**)
 
-> **Disclaimer:** None of the external HTTP APIs, telephony webhooks, ASR/TTS pipelines, or outbound notification workers described below exist in the current repository. They represent the recommended production evolution around the existing `WorkflowRunner` and service layer.
+> **Disclaimer:** None of the external booking-platform integrations, external HTTP APIs, telephony webhooks, ASR/TTS pipelines, or outbound notification workers described below exist in the current repository. They are **proposed architecture only (not implemented)** representing the recommended production evolution around the existing `WorkflowRunner` and service layer.
 
-### 17.1 Proposed External Telephony Adapter (Twilio / Exotel — Future)
+### 17.1 Proposed External Booking-Platform & Telephony Integration (Twilio / Exotel / External CRM — Proposed, Not Implemented)
 
 ```mermaid
 flowchart LR
-    TEL["Twilio / Exotel PSTN Gateway (Proposed)"] -->|Signed HTTPS Webhook| GW["FastAPI Webhook Gateway (Proposed)"]
+    BP["External Booking Platform / CRM (Proposed — Not Implemented)"] <-->|REST / Outbox Sync (Proposed)| GW["FastAPI Integration & Webhook Gateway (Proposed)"]
+    TEL["Twilio / Exotel PSTN Gateway (Proposed)"] -->|Signed HTTPS Webhook| GW
     GW -->|Verify Signature & Idempotency Key| WR["Existing LangGraph WorkflowRunner"]
     GW -->|Stream Audio / Transcripts| ASR["Streaming ASR + TTS Engine (Proposed)"]
     WR --> PG["Existing PostgreSQL + PostgresSaver"]
@@ -260,6 +264,9 @@ flowchart LR
     WR -->|Event Outbox| NOTIF["WhatsApp / SMS Notification Worker (Proposed)"]
 ```
 
+- **Proposed External Booking-Platform Integration (Not Implemented):**
+  - Inbound booking sync (`POST /integrations/bookings/sync` — proposed): Upsert external booking IDs, customer contact preferences, and technician slot inventory into PostgreSQL while preserving `uq_visits_slot_id` and `excl_technician_slots_no_overlap`.
+  - Outbound status push via transactional outbox (proposed): Publish confirmed, cancelled, rescheduled, Do-Not-Call, and human-escalation outcomes back to an external booking/CRM platform with idempotent delivery keys.
 - **Proposed Webhook Endpoints (Not Implemented):**
   - `POST /webhooks/telephony/call-status` — Maps provider call status callbacks (`ringing`, `in-progress`, `no-answer`, `busy`, `failed`, `completed`) to `WorkflowRunner.simulate_no_answer()` or terminal call cleanup.
   - `POST /webhooks/telephony/dtmf` — Maps DTMF digits (`Digits=1|2|3|7`) to `WorkflowRunner.submit_menu_response(thread_id, digits)` and returns TwiML/Exotel XML prompts.

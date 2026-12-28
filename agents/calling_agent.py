@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from datetime import date
 from typing import Any
 
 from agents.config import ShramiiAppConfig, get_app_config
@@ -24,6 +25,7 @@ from agents.intent_classifier import (
     SafeFallbackIntentClassifier,
     assess_safety_fallback,
     extract_slot_preference_from_text,
+    is_negated_cancellation,
 )
 from agents.llm_config import is_groq_configured
 from agents.schemas.calling import (
@@ -257,17 +259,21 @@ class CallingAgent:
         classifier: IntentClassifier | None = None,
         config: ShramiiAppConfig | None = None,
         use_llm: bool | None = None,
+        reference_date: date | None = None,
     ) -> None:
         self._config = config or get_app_config()
         self._classifier = classifier
         self._use_llm = use_llm
+        self._reference_date = reference_date
         self._fallback_offline = SafeFallbackIntentClassifier(
             config=self._config,
             conservative_on_model_error=False,
+            reference_date=self._reference_date,
         )
         self._fallback_on_error = SafeFallbackIntentClassifier(
             config=self._config,
             conservative_on_model_error=True,
+            reference_date=self._reference_date,
         )
 
     def resolve_classifier(self) -> IntentClassifier:
@@ -281,7 +287,10 @@ class CallingAgent:
             should_use_llm = (not in_pytest) and is_groq_configured()
 
         if should_use_llm:
-            self._classifier = GroqIntentClassifier(config=self._config)
+            self._classifier = GroqIntentClassifier(
+                config=self._config,
+                reference_date=self._reference_date,
+            )
             return self._classifier
 
         return self._fallback_offline
@@ -686,10 +695,42 @@ class CallingAgent:
             )
 
         # Extract any structured slot preference (LLM-provided or fallback parser).
-        slot_pref = classification.slot_preference or extract_slot_preference_from_text(raw_text)
+        slot_pref = classification.slot_preference or extract_slot_preference_from_text(
+            raw_text,
+            reference_date=self._reference_date,
+        )
         post_confirmation = (
             visit_status == VisitStatus.CONFIRMED or stage == CallStage.DETAIL_COLLECTION
         )
+
+        # ------------------------------------------------------------------
+        # Defensive Negated-Cancellation Guard (Both Pending & Confirmed)
+        # ------------------------------------------------------------------
+        if classification.intent == CustomerIntent.CANCELLATION and is_negated_cancellation(
+            raw_text
+        ):
+            clarify_msg = (
+                classification.clarification_question
+                or SafeFallbackIntentClassifier._negated_cancel_clarification_prompt(reply_lang)
+            )
+            return CallingAgentResult(
+                response_type=CallResponseType.OTHER,
+                reply_message=clarify_msg,
+                language=reply_lang,
+                pressed_key=None,
+                raw_input=raw_text,
+                previous_stage=stage,
+                next_stage=stage,
+                next_action=CallNextAction.WAIT_FOR_CUSTOMER,
+                target_visit_status=None,
+                should_release_slot=False,
+                requires_clarification=True,
+                intent_classification=classification,
+                reason=(
+                    "Refused to cancel because customer negated cancellation; "
+                    "preserving appointment and requesting clarification."
+                ),
+            )
 
         # ------------------------------------------------------------------
         # Policy 5: Post-Confirmation Change of Mind / Cancellation / Reschedule
@@ -765,10 +806,13 @@ class CallingAgent:
             CustomerIntent.RESCHEDULING,
             CustomerIntent.CHANGE_OF_MIND,
         }:
+            has_unrecognized_date = bool(
+                slot_pref is not None and slot_pref.relative_date == "unrecognized_date"
+            )
             if (
                 slot_pref is not None
-                and slot_pref.is_ambiguous
-                and classification.requires_clarification
+                and (slot_pref.is_ambiguous or has_unrecognized_date)
+                and (classification.requires_clarification or has_unrecognized_date)
             ):
                 clarify_msg = (
                     classification.clarification_question
@@ -793,8 +837,9 @@ class CallingAgent:
                     slot_preference=slot_pref,
                     intent_classification=classification,
                     reason=(
-                        "Customer requested rescheduling with an ambiguous time preference; "
-                        "asking for a clearer time window before changing any slot."
+                        "Customer requested rescheduling with an ambiguous or unrecognized "
+                        "date/time preference; asking for a clearer date/time before "
+                        "changing any slot."
                     ),
                 )
 

@@ -7,17 +7,18 @@
 
 ## 1. Automated Validation Summary
 
-| Check | Command | Result | Scope |
-| :--- | :--- | :--- | :--- |
-| **Full Test Suite** | `.\.venv\Scripts\python.exe -m pytest -v` | **130 passed, 0 failed, 0 skipped** (`25.37s`) | All 13 test modules (calling, detail, decision, RAG, scheduler, seed, database, workflow, dashboard, audit fixes, duplicate prompts, RAG escalation dedup, DNC, No Answer & Human Review fixes) |
-| **Dashboard Suite** | `.\.venv\Scripts\python.exe -m pytest tests/test_dashboard.py -v` | **9 passed, 0 failed** (`13.73s`) | App startup, KPIs, phone masking, AppTest renders, Phase 11 UI helpers, deterministic seeded-date checks |
-| **Static Lint** | `.\.venv\Scripts\ruff.exe check .` | **All checks passed!** (`0` errors) | Full codebase lint & line-length check |
-| **Live Groq Check** | `.\.venv\Scripts\python.exe -m evaluation.verify_groq_live` | **PASSED (Live API)** | `openai/gpt-oss-120b` EN/HI structured extraction (`json_schema`), supported EN/HI RAG, unsupported RAG handoff |
-| **Live LangSmith Check** | `.\.venv\Scripts\python.exe -m evaluation.verify_langsmith_live` | **PASSED (HTTP 202 Ingestion)** | Successful synthetic workflow trace + controlled failure trace accepted at AWS US endpoint; 0 privacy leaks |
+| Check | Command | Passed | Failed | Skipped | Scope |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **Full Offline Test Suite** | `.\.venv\Scripts\python.exe -m pytest -v` | **196** | **0** | **0** | All 17 test modules (calling, detail, decision, RAG, RAG performance cache, scheduler, seed, database, workflow, dashboard, audit fixes, duplicate prompts, RAG escalation dedup, DNC, No Answer & Human Review fixes, dynamic intelligence, and fallback-intent regressions) |
+| **Fallback-Intent Regression Suite** | `.\.venv\Scripts\python.exe -m pytest tests/test_fallback_intent_regressions.py -v` | **46** | **0** | **0** | False-DNC prevention, negated-cancellation protection (pending & confirmed), dynamic `Asia/Kolkata` date injection, weekday/explicit/unrecognized date handling, expanded safety fallback + local denial handling, and Groq-outage safety |
+| **Dynamic-Intelligence Suite** | `.\.venv\Scripts\python.exe -m pytest tests/test_dynamic_intelligence.py -v` | **15** | **0** | **0** | Negation/polarity, mocked Groq structured output, HITL safety bypass, dynamic date/slot matching, and centralized config policy |
+| **Static Lint** | `.\.venv\Scripts\ruff.exe check .` | **0 errors** | **0** | **0** | Full codebase lint & line-length check (`All checks passed!`) |
+| **Live Groq Check (Optional Standalone CLI)** | `.\.venv\Scripts\python.exe -m evaluation.verify_groq_live` | *Prior CLI run* | — | — | Not executed during offline `pytest` runs; requires live `GROQ_API_KEY` |
+| **Live LangSmith Check (Optional Standalone CLI)** | `.\.venv\Scripts\python.exe -m evaluation.verify_langsmith_live` | *Prior CLI run* | — | — | Not executed during offline `pytest` runs; requires live `LANGSMITH_API_KEY` |
 
-> **Automated vs. Manual Verification Distinction:**
-> - **Automated (`pytest` / `AppTest`):** All 130 tests run deterministically offline against isolated PostgreSQL savepoint transactions, isolated ChromaDB directories, and tracked MongoDB cleanup.
-> - **Manual / Live Browser Verification:** Live Streamlit UI workflows (Call Simulator IVR/text turns, Human Review escalation resolution, RAG tester, Appointments filters, Aurora Glass visual review at `1536×864` and `1366×768`) and live Groq/LangSmith API executions were verified separately without modifying seeded demo baselines.
+> **Automated Offline vs. Live Verification Distinction:**
+> - **Automated Offline (`pytest` / `AppTest`):** All **196 passed, 0 failed, 0 skipped** tests run deterministically offline without live Groq or LangSmith API credentials, using rolled-back PostgreSQL savepoint transactions, isolated ChromaDB directories, and tracked MongoDB cleanup.
+> - **Live API & Browser Checks:** Standalone live Groq (`evaluation.verify_groq_live`), live LangSmith (`evaluation.verify_langsmith_live`), and live browser visual checks were performed in prior standalone verification sessions and were **not** re-run during the latest offline bug-fix pass.
 
 ---
 
@@ -117,6 +118,7 @@
 
 | Verification Area | Automated Evidence | Manual / Live Evidence |
 | :--- | :--- | :--- |
+| **Fallback-Intent Critical Bug Fixes (False DNC, Negated Cancellation, Dynamic Dates, Expanded Safety)** | `tests/test_fallback_intent_regressions.py` (`46/46` passing, `0` skipped) + `tests/test_dynamic_intelligence.py` (`15/15` passing, `0` skipped) | Verified completely offline (no live Groq credentials required); confirms zero false DNC persistence, zero accidental cancellation/slot release across pending & confirmed states, dynamic `Asia/Kolkata` date/weekday injection + `UnrecognizedDateError` guard, and burning/melting safety escalation with local denial handling |
 | **No Answer Status-Preservation Regression Fix** | `tests/test_no_answer_and_human_review_fixes.py` (4 Issue 1 tests, including real `PostgresSaver` live-stack test asserting `preserved_visit_status="confirmed"`, status-accurate `reason`, 6-segment `dedup_key`, unchanged slot/technician/waitlist) | Verified live after restarting Streamlit cleanly |
 | **Human Review Context & Mandatory Note Validation** | `tests/test_no_answer_and_human_review_fixes.py` (4 Issue 2 tests: Window AC vs. Refrigerator context preservation, blank/whitespace note rejection at Pydantic + Service + UI AppTest layers, exact verbatim note storage, historical record non-mutation) | Verified live in **Human Review** UI (Pending + Resolved tabs) |
 | **Duplicate Confirmation Prompt Elimination (EN/HI/Hinglish)** | `tests/test_duplicate_messages.py` (`7/7` passing including Call Simulator `AppTest` across reruns) | Verified live in browser on fresh conversations |

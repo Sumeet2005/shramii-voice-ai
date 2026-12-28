@@ -130,7 +130,10 @@ class DecisionService:
                 if slot_pref is None and enriched_input.calling_agent_result is not None:
                     slot_pref = enriched_input.calling_agent_result.slot_preference
                 if slot_pref is None and visit.preferred_time_text:
-                    slot_pref = extract_slot_preference_from_text(visit.preferred_time_text)
+                    slot_pref = extract_slot_preference_from_text(
+                        visit.preferred_time_text,
+                        reference_date=self._reference_date,
+                    )
                 enriched_input.requested_slot_preference = slot_pref
 
                 if slot_pref is not None and slot_pref.has_any_constraint():
@@ -142,13 +145,18 @@ class DecisionService:
                         reference_date=self._reference_date,
                         session=db,
                     )
-                    enriched_input.service_date = match_res.requested_date
-                    if match_res.matched_slots:
-                        enriched_input.available_alternative_slots = match_res.matched_slots
-                        enriched_input.requested_slot_unavailable = False
-                    else:
-                        enriched_input.available_alternative_slots = match_res.alternative_slots
+                    if match_res.date_unresolved:
+                        enriched_input.available_alternative_slots = []
                         enriched_input.requested_slot_unavailable = True
+                    else:
+                        if match_res.requested_date is not None:
+                            enriched_input.service_date = match_res.requested_date
+                        if match_res.matched_slots:
+                            enriched_input.available_alternative_slots = match_res.matched_slots
+                            enriched_input.requested_slot_unavailable = False
+                        else:
+                            enriched_input.available_alternative_slots = match_res.alternative_slots
+                            enriched_input.requested_slot_unavailable = True
                 else:
                     enriched_input.available_alternative_slots = find_available_slots(
                         service_date,

@@ -21,7 +21,11 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from agents.config import ShramiiAppConfig, get_app_config
-from agents.intent_classifier import extract_slot_preference_from_text
+from agents.intent_classifier import (
+    current_business_date,
+    extract_slot_preference_from_text,
+    resolve_weekday_date,
+)
 from agents.schemas.calling import SlotPreferenceEntities
 from agents.schemas.decision import (
     AvailableSlotInfo,
@@ -84,6 +88,10 @@ class SchedulingConflict(SchedulingError):
     """Raised on overlapping slots, invalid transitions, or constraint conflicts."""
 
 
+class UnrecognizedDateError(SchedulingError, ValueError):
+    """Raised when a customer-supplied date expression cannot be validly resolved."""
+
+
 # ---------------------------------------------------------------------------
 # Structured Output Schemas (Pydantic v2)
 # ---------------------------------------------------------------------------
@@ -142,7 +150,8 @@ class DailyScheduleReport(BaseModel):
 class SlotPreferenceMatchResult(BaseModel):
     """Result of resolving a natural-language slot preference against PostgreSQL."""
 
-    requested_date: date
+    requested_date: date | None = None
+    date_unresolved: bool = False
     has_preference_filter: bool = False
     requested_slot_available: bool = False
     matched_slots: list[AvailableSlotInfo] = Field(default_factory=list)
@@ -283,27 +292,45 @@ def resolve_requested_date(
     fallback_date: date | None = None,
     reference_date: date | None = None,
 ) -> date:
-    """Resolve a customer's relative/explicit date preference in Asia/Kolkata timezone."""
-    today_ist = reference_date if reference_date is not None else now_ist().date()
+    """Resolve a customer's relative/weekday/explicit date preference in business timezone.
+
+    Raises `UnrecognizedDateError` when the customer supplied an explicit or relative
+    date cue that cannot be parsed into a valid calendar date, rather than silently
+    mapping an unrecognized date back onto `fallback_date`.
+    """
+    today_ist = current_business_date(get_app_config(), reference_date=reference_date)
     default_date = fallback_date if fallback_date is not None else (today_ist + timedelta(days=1))
 
     if slot_preference is None:
         return default_date
 
     if slot_preference.explicit_date_iso:
+        raw_iso = slot_preference.explicit_date_iso.strip()
         try:
-            return date.fromisoformat(slot_preference.explicit_date_iso.strip())
-        except ValueError:
-            pass
+            return date.fromisoformat(raw_iso)
+        except ValueError as exc:
+            raise UnrecognizedDateError(
+                f"Invalid explicit_date_iso '{raw_iso}'; cannot resolve requested date."
+            ) from exc
 
     rel = (slot_preference.relative_date or "").strip().lower()
+    if not rel:
+        return default_date
     if rel == "today":
         return today_ist
     if rel == "tomorrow":
         return today_ist + timedelta(days=1)
     if rel == "day_after_tomorrow":
         return today_ist + timedelta(days=2)
-    return default_date
+
+    resolved_weekday = resolve_weekday_date(rel, today_ist)
+    if resolved_weekday is not None:
+        return resolved_weekday
+
+    raise UnrecognizedDateError(
+        f"Unrecognized date preference '{slot_preference.relative_date}'; "
+        "refusing to map to the original appointment date."
+    )
 
 
 def slot_matches_preference(
@@ -524,11 +551,26 @@ def match_available_slots_for_preference(
     the original visit date when an explicitly requested date (such as 'tomorrow'
     or an ISO date) has zero compatible available slots.
     """
-    target_date = resolve_requested_date(
-        slot_preference,
-        fallback_date=service_date,
-        reference_date=reference_date,
-    )
+    try:
+        target_date = resolve_requested_date(
+            slot_preference,
+            fallback_date=service_date,
+            reference_date=reference_date,
+        )
+    except UnrecognizedDateError:
+        return SlotPreferenceMatchResult(
+            requested_date=None,
+            date_unresolved=True,
+            has_preference_filter=True,
+            requested_slot_available=False,
+            matched_slots=[],
+            alternative_slots=[],
+            preference_summary=(
+                slot_preference.raw_time_expression
+                if slot_preference and slot_preference.raw_time_expression
+                else "unrecognized date"
+            ),
+        )
 
     all_open = [
         slot
